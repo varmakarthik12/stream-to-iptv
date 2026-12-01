@@ -3,8 +3,10 @@ package stream
 import (
 	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -86,6 +88,75 @@ func ResolveSystemFFmpeg() string {
 	return "ffmpeg"
 }
 
+// ResolveFFprobeBinary discovers the matching ffprobe binary alongside FFmpeg or on PATH.
+func (m *Manager) ResolveFFprobeBinary() string {
+	ffmpegBin := m.ResolveFFmpegBinary()
+	probeName := "ffprobe"
+	if runtime.GOOS == "windows" {
+		probeName = "ffprobe.exe"
+	}
+	if ffmpegBin != "" && ffmpegBin != "ffmpeg" && ffmpegBin != "ffmpeg.exe" {
+		sibling := filepath.Join(filepath.Dir(ffmpegBin), probeName)
+		if fileExistsAndExec(sibling) {
+			return sibling
+		}
+	}
+	if candidate, err := exec.LookPath(probeName); err == nil && candidate != "" {
+		if resolved, err := filepath.EvalSymlinks(candidate); err == nil && resolved != "" {
+			candidate = resolved
+		}
+		if runtime.GOOS == "windows" {
+			if realBin := unwrapWindowsShimFor(candidate, "ffprobe.exe"); realBin != "" {
+				return realBin
+			}
+		}
+		return candidate
+	}
+	return "ffprobe"
+}
+
+var bareIPv4PortPattern = regexp.MustCompile(`^\d{1,3}(?:\.\d{1,3}){3}:\d+(?:[/?].*)?$`)
+
+// NormalizeMediaURL sanitizes common user entry typos in stream URLs and validates incomplete schemes.
+func NormalizeMediaURL(raw string) (string, error) {
+	u := strings.TrimSpace(raw)
+	if u == "" {
+		return "", fmt.Errorf("media URL is required")
+	}
+
+	lower := strings.ToLower(u)
+	switch lower {
+	case "udp", "udp:", "udp://", "http", "http:", "http://", "https", "https:", "https://",
+		"rtsp", "rtsp:", "rtsp://", "rtmp", "rtmp:", "rtmp://", "srt", "srt:", "srt://":
+		return "", fmt.Errorf("incomplete media URL %q: missing host and port", u)
+	}
+
+	// Fix common typo "udp:.//239.x.x.x:port" -> "udp://239.x.x.x:port"
+	if strings.HasPrefix(lower, "udp:.//") {
+		u = "udp://" + strings.TrimLeft(u[len("udp:.//"):], "/")
+	} else if strings.HasPrefix(lower, "udp:") && !strings.HasPrefix(lower, "udp://") {
+		// Fix missing slashes or extra colons "udp:239.x.x.x:port" / "udp:://239..." -> "udp://239.x.x.x:port"
+		u = "udp://" + strings.TrimLeft(u[len("udp:"):], ":/")
+	} else if bareIPv4PortPattern.MatchString(u) {
+		// Fix bare multicast/unicast address "239.x.x.x:5555" -> "udp://239.x.x.x:5555"
+		u = "udp://" + u
+	}
+
+	// Validate host presence for network scheme URLs after normalization
+	lowerNorm := strings.ToLower(u)
+	for _, scheme := range []string{"udp://", "http://", "https://", "rtsp://", "rtmp://", "srt://"} {
+		if strings.HasPrefix(lowerNorm, scheme) {
+			parsed, err := url.Parse(u)
+			if err != nil || strings.TrimSpace(parsed.Hostname()) == "" {
+				return "", fmt.Errorf("incomplete media URL %q: missing host", raw)
+			}
+			break
+		}
+	}
+
+	return u, nil
+}
+
 func fileExistsAndExec(path string) bool {
 	info, err := os.Stat(path)
 	if err != nil || info.IsDir() {
@@ -94,9 +165,13 @@ func fileExistsAndExec(path string) bool {
 	return true
 }
 
-// unwrapWindowsShim inspects whether candidate is a known Windows shim (Scoop, Chocolatey)
-// and dynamically resolves the real binary target without hardcoding paths.
 func unwrapWindowsShim(candidate string) string {
+	return unwrapWindowsShimFor(candidate, "ffmpeg.exe")
+}
+
+// unwrapWindowsShimFor inspects whether candidate is a known Windows shim (Scoop, Chocolatey)
+// and dynamically resolves the real binary target without hardcoding paths.
+func unwrapWindowsShimFor(candidate string, targetExe string) string {
 	dir := filepath.Dir(candidate)
 
 	// A. Check for Scoop shim (.shim text file next to .exe)
@@ -136,7 +211,7 @@ func unwrapWindowsShim(candidate string) string {
 				if err != nil {
 					return nil
 				}
-				if !d.IsDir() && strings.EqualFold(d.Name(), "ffmpeg.exe") {
+				if !d.IsDir() && strings.EqualFold(d.Name(), targetExe) {
 					realBin = path
 					return filepath.SkipAll
 				}
@@ -180,19 +255,34 @@ func killStreamProcessesBySlug(slug string) {
 }
 
 type ProcessState struct {
-	StreamID       string
-	Slug           string
-	Pid            int
-	Status         string // idle, starting, running, error, stopped
-	ErrorMessage   string
+	StreamID        string
+	Slug            string
+	Pid             int
+	Status          string // idle, starting, running, error, stopped
+	ErrorMessage    string
+	VideoCodec      string
+	AudioCodec      string
+	Resolution      string
 	StartedAt       time.Time
 	LastActivity    time.Time
 	ErrorStartedAt  time.Time
 	ColdStarting    bool
 	TransitionUntil time.Time
+	BumperNextSeq   int
+	LiveSeqOffset   int
+	generation      uint64
+	loopDone        chan struct{}
 	CancelFunc      context.CancelFunc
-	Logs           []models.StreamLogEntry
-	mu             sync.RWMutex
+	Logs            []models.StreamLogEntry
+	mu              sync.RWMutex
+}
+
+type StreamRuntimeInfo struct {
+	Status       string
+	ErrorMessage string
+	VideoCodec   string
+	AudioCodec   string
+	Resolution   string
 }
 
 func (ps *ProcessState) AddLog(msg string) {
@@ -277,6 +367,56 @@ func (m *Manager) GetStreamErrorMessage(slug string) string {
 	return ""
 }
 
+func (m *Manager) GetStreamState(slug string) (status string, errMsg string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if state, ok := m.processes[slug]; ok {
+		state.mu.RLock()
+		defer state.mu.RUnlock()
+		return state.Status, state.ErrorMessage
+	}
+	return "idle", ""
+}
+
+func (m *Manager) GetStreamMediaInfo(slug string) (videoCodec, audioCodec, resolution string) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if state, ok := m.processes[slug]; ok {
+		state.mu.RLock()
+		defer state.mu.RUnlock()
+		return state.VideoCodec, state.AudioCodec, state.Resolution
+	}
+	return "", "", ""
+}
+
+func (m *Manager) GetStreamRuntimeInfo(slug string) StreamRuntimeInfo {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if state, ok := m.processes[slug]; ok {
+		state.mu.RLock()
+		defer state.mu.RUnlock()
+		return StreamRuntimeInfo{
+			Status:       state.Status,
+			ErrorMessage: state.ErrorMessage,
+			VideoCodec:   state.VideoCodec,
+			AudioCodec:   state.AudioCodec,
+			Resolution:   state.Resolution,
+		}
+	}
+	return StreamRuntimeInfo{Status: "idle"}
+}
+
+func (m *Manager) GetLiveSeqOffset(slug string) int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if state, ok := m.processes[slug]; ok {
+		state.mu.RLock()
+		defer state.mu.RUnlock()
+		return state.LiveSeqOffset
+	}
+	return 0
+}
+
 func (m *Manager) GetStreamLogs(slug string) []models.StreamLogEntry {
 	m.mu.RLock()
 	state, ok := m.processes[slug]
@@ -337,35 +477,61 @@ func (m *Manager) Touch(slug string) {
 	state.Status = "starting"
 	state.ColdStarting = true
 	state.TransitionUntil = time.Time{}
+	state.BumperNextSeq = 0
+	state.LiveSeqOffset = 0
 	state.mu.Unlock()
 
 	go m.StartStream(stream)
 }
 
 // StartStream initializes and launches FFmpeg for the given stream.
-// It guards against duplicate launches from any call site (Touch, checkAutoRecover, or direct).
+// It guarantees at most one active runFFmpegLoop goroutine owns this stream at a time.
 func (m *Manager) StartStream(stream *models.Stream) error {
 	state := m.getOrCreateState(stream)
 
 	state.mu.Lock()
-	// Guard: only one goroutine may start FFmpeg at a time.
-	// If a live process is running (Pid > 0) with an active cancel func, bail out.
-	if state.Status == "running" || state.Status == "starting" {
-		if state.CancelFunc != nil && state.Pid > 0 {
+	// Guard: if a loop goroutine is already actively starting/running this stream, do not spawn a duplicate.
+	if state.loopDone != nil && (state.Status == "running" || state.Status == "starting") {
+		state.mu.Unlock()
+		return nil
+	}
+	// If a previous loop is still winding down (e.g. sleeping in always_on backoff), cancel and wait briefly.
+	if state.loopDone != nil {
+		prevCancel := state.CancelFunc
+		prevDone := state.loopDone
+		state.generation++
+		state.CancelFunc = nil
+		state.mu.Unlock()
+		if prevCancel != nil {
+			prevCancel()
+		}
+		select {
+		case <-prevDone:
+		case <-time.After(3 * time.Second):
+		}
+		state.mu.Lock()
+		if state.loopDone != nil && (state.Status == "running" || state.Status == "starting") {
 			state.mu.Unlock()
 			return nil
 		}
 	}
-	if state.CancelFunc != nil && state.Pid == 0 {
-		state.CancelFunc()
-		state.CancelFunc = nil
-	}
+
+	state.generation++
+	myGen := state.generation
+	done := make(chan struct{})
+	state.loopDone = done
 	state.Status = "starting"
 	state.StartedAt = time.Now()
 	state.LastActivity = time.Now()
 	state.ColdStarting = true
 	state.TransitionUntil = time.Time{}
+	state.BumperNextSeq = 0
+	state.LiveSeqOffset = 0
+	state.ErrorStartedAt = time.Time{}
 	state.ErrorMessage = ""
+	state.VideoCodec = ""
+	state.AudioCodec = ""
+	state.Resolution = ""
 
 	ctx, cancel := context.WithCancel(context.Background())
 	state.CancelFunc = cancel
@@ -376,22 +542,29 @@ func (m *Manager) StartStream(stream *models.Stream) error {
 	streamDir := filepath.Join(db.GetStreamsDir(), stream.Slug)
 	m.cleanupStreamDir(stream.Slug)
 	if err := os.MkdirAll(streamDir, 0755); err != nil {
+		errMsg := fmt.Sprintf("Failed to create stream folder: %v", err)
 		state.mu.Lock()
-		state.Status = "error"
-		state.ErrorMessage = fmt.Sprintf("Failed to create stream folder: %v", err)
+		if state.generation == myGen {
+			state.Status = "error"
+			state.ErrorMessage = errMsg
+			state.CancelFunc = nil
+			state.loopDone = nil
+		}
 		state.mu.Unlock()
-		state.AddLog("ERROR: " + state.ErrorMessage)
+		cancel()
+		close(done)
+		state.AddLog("ERROR: " + errMsg)
 		return err
 	}
 
-	go m.runFFmpegLoop(ctx, stream, state, streamDir)
+	go m.runFFmpegLoop(ctx, stream, state, streamDir, myGen, done)
 	return nil
 }
 
 func (m *Manager) StopStream(slug string) {
-	m.mu.Lock()
+	m.mu.RLock()
 	state, exists := m.processes[slug]
-	m.mu.Unlock()
+	m.mu.RUnlock()
 
 	if !exists {
 		return
@@ -399,22 +572,42 @@ func (m *Manager) StopStream(slug string) {
 
 	state.mu.Lock()
 	pid := state.Pid
-	if state.CancelFunc != nil {
-		state.CancelFunc()
-		state.CancelFunc = nil
-	}
+	cancel := state.CancelFunc
+	done := state.loopDone
+	state.generation++
+	state.CancelFunc = nil
 	state.Pid = 0
 	state.Status = "stopped"
 	state.ErrorStartedAt = time.Time{}
 	state.ErrorMessage = ""
+	state.VideoCodec = ""
+	state.AudioCodec = ""
+	state.Resolution = ""
 	state.ColdStarting = false
 	state.TransitionUntil = time.Time{}
+	state.BumperNextSeq = 0
+	state.LiveSeqOffset = 0
 	state.mu.Unlock()
 
+	if cancel != nil {
+		cancel()
+	}
 	if pid > 0 {
 		killProcessTree(pid)
 	}
 	killStreamProcessesBySlug(slug)
+
+	if done != nil {
+		select {
+		case <-done:
+		case <-time.After(3 * time.Second):
+		}
+		state.mu.Lock()
+		if state.loopDone == done {
+			state.loopDone = nil
+		}
+		state.mu.Unlock()
+	}
 
 	state.AddLog("Stream stopped by user/system")
 	m.cleanupStreamDir(slug)
@@ -447,33 +640,105 @@ func (m *Manager) cleanupStreamDir(slug string) {
 	}
 }
 
-func (m *Manager) runFFmpegLoop(ctx context.Context, stream *models.Stream, state *ProcessState, streamDir string) {
+type ffmpegRunOptions struct {
+	AnalyzeDuration string
+	ProbeSize       string
+	AudioMode       string // "", "index", "none"
+	AudioStreamIdx  int
+}
+
+const maxCollectorLines = 250
+
+type runLogCollector struct {
+	mu    sync.Mutex
+	lines []string
+}
+
+func (c *runLogCollector) Add(line string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.lines) >= maxCollectorLines {
+		// Retain sliding tail window so exit diagnostics and late failures are never truncated
+		copy(c.lines, c.lines[1:])
+		c.lines[len(c.lines)-1] = line
+		return
+	}
+	c.lines = append(c.lines, line)
+}
+
+func (c *runLogCollector) Snapshot() []string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	res := make([]string, len(c.lines))
+	copy(res, c.lines)
+	return res
+}
+
+func (m *Manager) runFFmpegLoop(ctx context.Context, stream *models.Stream, state *ProcessState, streamDir string, myGen uint64, done chan struct{}) {
 	defer func() {
 		state.mu.Lock()
-		state.CancelFunc = nil
-		state.Pid = 0
+		if state.generation == myGen {
+			state.CancelFunc = nil
+			state.Pid = 0
+			if state.loopDone == done {
+				state.loopDone = nil
+			}
+		}
 		state.mu.Unlock()
+		close(done)
 	}()
 
 	retryCount := 0
 	maxRetries := 5
+	probeEscalated := false
+	audioFallbackApplied := false
+	opts := ffmpegRunOptions{}
 
 	for {
+		state.mu.Lock()
+		if state.generation != myGen {
+			state.mu.Unlock()
+			return
+		}
+		state.VideoCodec = ""
+		state.AudioCodec = ""
+		state.Resolution = ""
+		state.mu.Unlock()
+
 		select {
 		case <-ctx.Done():
 			state.mu.Lock()
-			state.Status = "idle"
+			if state.generation == myGen && state.Status != "stopped" {
+				state.Status = "idle"
+			}
 			state.mu.Unlock()
 			state.AddLog("Stream process stopped")
 			return
 		default:
 		}
 
-		args := buildFFmpegArgs(stream, streamDir)
+		preparedURL, _, normErr := prepareInputURL(stream)
+		if normErr != nil {
+			errMsg := normErr.Error()
+			state.mu.Lock()
+			if state.generation == myGen {
+				state.Status = "error"
+				state.ErrorMessage = errMsg
+				if state.ErrorStartedAt.IsZero() {
+					state.ErrorStartedAt = time.Now()
+				}
+			}
+			state.mu.Unlock()
+			state.AddLog("ERROR: " + errMsg)
+			return
+		}
+
+		args := buildFFmpegArgsWithOptions(stream, streamDir, opts)
 		ffmpegBin := m.ResolveFFmpegBinary()
 		state.AddLog("Executing: " + ffmpegBin + " " + strings.Join(args, " "))
 
 		cmd := exec.CommandContext(ctx, ffmpegBin, args...)
+		cmd.WaitDelay = 3 * time.Second
 		cmd.Cancel = func() error {
 			if cmd.Process != nil && cmd.Process.Pid > 0 {
 				killProcessTree(cmd.Process.Pid)
@@ -491,83 +756,134 @@ func (m *Manager) runFFmpegLoop(ctx context.Context, stream *models.Stream, stat
 			state.AddLog(fmt.Sprintf("Failed to pipe stderr: %v", err))
 		}
 
+		attemptStarted := time.Now()
 		if err := cmd.Start(); err != nil {
+			errMsg := fmt.Sprintf("Failed to start FFmpeg: %v", err)
 			state.mu.Lock()
-			state.Status = "error"
-			state.ErrorMessage = fmt.Sprintf("Failed to start FFmpeg: %v", err)
-			if state.ErrorStartedAt.IsZero() {
-				state.ErrorStartedAt = time.Now()
+			if state.generation == myGen {
+				state.Status = "error"
+				state.ErrorMessage = errMsg
+				if state.ErrorStartedAt.IsZero() {
+					state.ErrorStartedAt = time.Now()
+				}
 			}
 			state.mu.Unlock()
-			state.AddLog("ERROR: " + state.ErrorMessage)
+			state.AddLog("ERROR: " + errMsg)
 			return
 		}
 
 		pid := cmd.Process.Pid
 		state.mu.Lock()
+		if state.generation != myGen {
+			state.mu.Unlock()
+			killProcessTree(pid)
+			return
+		}
 		state.Pid = pid
 		state.Status = "running"
 		state.ErrorStartedAt = time.Time{}
 		state.mu.Unlock()
 
-		// Read output logs asynchronously
-		go m.pipeLogs(stdout, state)
-		go m.pipeLogs(stderr, state)
-
-		// Watch context cancellation to forcefully terminate process tree on Windows/Unix
-		stopWatch := make(chan struct{})
+		collector := &runLogCollector{}
+		var pipeWG sync.WaitGroup
+		pipeWG.Add(2)
 		go func() {
-			select {
-			case <-ctx.Done():
-				killProcessTree(pid)
-			case <-stopWatch:
-			}
+			defer pipeWG.Done()
+			m.pipeLogs(stdout, state, collector)
+		}()
+		go func() {
+			defer pipeWG.Done()
+			m.pipeLogs(stderr, state, collector)
 		}()
 
+		// Drain pipes before Wait() per os/exec.Cmd contract so all stderr diagnostics are captured
+		pipeWG.Wait()
 		err = cmd.Wait()
-		close(stopWatch)
 
 		state.mu.Lock()
-		state.Pid = 0
-		wasStopped := state.Status == "stopped" || ctx.Err() != nil
+		if state.generation == myGen {
+			state.Pid = 0
+		}
+		wasStopped := state.generation != myGen || state.Status == "stopped" || ctx.Err() != nil
 		state.mu.Unlock()
 
 		if wasStopped {
 			state.mu.Lock()
-			if state.Status != "stopped" {
+			if state.generation == myGen && state.Status != "stopped" {
 				state.Status = "idle"
+				state.ErrorStartedAt = time.Time{}
+				state.ErrorMessage = ""
 			}
-			state.ErrorStartedAt = time.Time{}
-			state.ErrorMessage = ""
 			state.mu.Unlock()
 			state.AddLog("Stream process stopped")
 			return
 		}
 
-		state.mu.Lock()
-		state.Status = "error"
-		if state.ErrorStartedAt.IsZero() {
-			state.ErrorStartedAt = time.Now()
+		attemptElapsed := time.Since(attemptStarted)
+		logLines := collector.Snapshot()
+
+		// Fast adaptive fallback if Tier-1 MPTS probing or broken audio PID caused early header/probe failure
+		if attemptElapsed < 20*time.Second && ctx.Err() == nil {
+			if !probeEscalated && strings.TrimSpace(stream.AnalyzeDuration) == "" && strings.TrimSpace(stream.ProbeSize) == "" && hasProbeFailure(logLines) {
+				probeEscalated = true
+				opts.AnalyzeDuration = "5000000"
+				opts.ProbeSize = "10000000"
+				state.AddLog("[Adaptive Probe] Initial fast probe failed to detect full stream parameters; retrying with extended probe (5s / 10MB)...")
+				m.cleanupStreamDir(stream.Slug)
+				continue
+			}
+			if !audioFallbackApplied && hasHeaderAudioFailure(logLines) {
+				excludeIdx := -1
+				if opts.AudioMode == "" {
+					excludeIdx = 0
+				} else if opts.AudioMode == "index" {
+					excludeIdx = opts.AudioStreamIdx
+				}
+				audioFallbackApplied = true
+				if workingIdx, ok := m.probeWorkingAudioIndex(ctx, stream, preparedURL, excludeIdx); ok {
+					opts.AudioMode = "index"
+					opts.AudioStreamIdx = workingIdx
+					state.AddLog(fmt.Sprintf("[Adaptive Audio] Default audio track lacked codec parameters; switching to audio stream index %d...", workingIdx))
+				} else {
+					opts.AudioMode = "none"
+					state.AddLog("[Adaptive Audio] No valid audio parameters detected; retrying video-only stream...")
+				}
+				m.cleanupStreamDir(stream.Slug)
+				continue
+			}
 		}
-		if err != nil {
-			state.ErrorMessage = fmt.Sprintf("FFmpeg exited with error: %v", err)
-		} else {
-			state.ErrorMessage = "FFmpeg process finished unexpectedly"
+
+		errMsg := formatFFmpegExitError(err, logLines)
+		state.mu.Lock()
+		if state.generation == myGen {
+			state.Status = "error"
+			if state.ErrorStartedAt.IsZero() {
+				state.ErrorStartedAt = time.Now()
+			}
+			state.ErrorMessage = errMsg
 		}
 		state.mu.Unlock()
 
-		state.AddLog(state.ErrorMessage)
+		state.AddLog(errMsg)
 
 		// Check if we should retry
 		if stream.Mode == "always_on" {
 			retryCount++
 			if retryCount > maxRetries {
 				state.AddLog(fmt.Sprintf("Max retries (%d) reached for always-on stream. Pausing...", maxRetries))
-				time.Sleep(30 * time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(30 * time.Second):
+				}
 				retryCount = 0
 			} else {
 				state.AddLog(fmt.Sprintf("Retrying always-on stream in 5 seconds (attempt %d)...", retryCount))
-				time.Sleep(5 * time.Second)
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(5 * time.Second):
+				}
 			}
 			continue
 		}
@@ -577,27 +893,258 @@ func (m *Manager) runFFmpegLoop(ctx context.Context, stream *models.Stream, stat
 	}
 }
 
-func (m *Manager) pipeLogs(reader io.ReadCloser, state *ProcessState) {
-	if reader == nil {
-		return
-	}
-	defer reader.Close()
-
-	scanner := bufio.NewScanner(reader)
-	for scanner.Scan() {
-		text := scanner.Text()
-		if text != "" {
-			state.AddLog(text)
+func hasProbeFailure(lines []string) bool {
+	for _, l := range lines {
+		if strings.Contains(l, "Could not find codec parameters") ||
+			strings.Contains(l, "unspecified size") ||
+			strings.Contains(l, "unspecified sample format") ||
+			strings.Contains(l, "sample rate not set") ||
+			strings.Contains(l, "not enough frames to estimate rate") ||
+			strings.Contains(l, "Consider increasing the value for the 'analyzeduration'") {
+			return true
 		}
+	}
+	return false
+}
+
+func hasHeaderAudioFailure(lines []string) bool {
+	hasWriteHeader := false
+	hasAudioStream := false
+	for _, l := range lines {
+		if strings.Contains(l, "sample rate not set") ||
+			strings.Contains(l, "unspecified sample format") {
+			return true
+		}
+		if strings.Contains(l, "Could not write header") {
+			hasWriteHeader = true
+		}
+		if outputAudioCodecRegex.MatchString(l) || strings.Contains(l, "Audio:") {
+			hasAudioStream = true
+		}
+	}
+	return hasWriteHeader && hasAudioStream
+}
+
+func formatFFmpegExitError(err error, lines []string) string {
+	for i := len(lines) - 1; i >= 0; i-- {
+		l := lines[i]
+		lower := strings.ToLower(l)
+		switch {
+		case strings.Contains(lower, "timed out") || strings.Contains(l, "Immediate exit requested"):
+			return "No signal received from upstream source (UDP timed out)"
+		case strings.Contains(l, "Protocol not found") || strings.Contains(l, "No such file or directory"):
+			return "Invalid or unreachable media source URL"
+		case strings.Contains(lower, "sample rate not set"):
+			return "Audio track missing sample rate / codec parameters (exit 234)"
+		case strings.Contains(l, "getaddrinfo"):
+			return "Unable to resolve media source host address"
+		}
+	}
+	if err != nil {
+		return fmt.Sprintf("FFmpeg exited with error: %v", err)
+	}
+	return "FFmpeg process finished unexpectedly"
+}
+
+type ffprobeOutput struct {
+	Programs []struct {
+		ProgramID int `json:"program_id"`
+		Streams   []struct {
+			Index      int    `json:"index"`
+			CodecType  string `json:"codec_type"`
+			SampleRate string `json:"sample_rate"`
+			Channels   int    `json:"channels"`
+		} `json:"streams"`
+	} `json:"programs"`
+	Streams []struct {
+		Index      int    `json:"index"`
+		CodecType  string `json:"codec_type"`
+		SampleRate string `json:"sample_rate"`
+		Channels   int    `json:"channels"`
+	} `json:"streams"`
+}
+
+func (m *Manager) probeWorkingAudioIndex(ctx context.Context, stream *models.Stream, preparedURL string, excludeIdx int) (int, bool) {
+	probeCtx, cancel := context.WithTimeout(ctx, 7*time.Second)
+	defer cancel()
+
+	ffprobeBin := m.ResolveFFprobeBinary()
+	args := []string{"-v", "quiet", "-analyzeduration", "5000000", "-probesize", "10000000", "-print_format", "json", "-show_programs", "-show_streams", preparedURL}
+	cmd := exec.CommandContext(probeCtx, ffprobeBin, args...)
+	out, err := cmd.Output()
+	if err != nil || len(out) == 0 {
+		return 0, false
+	}
+
+	var parsed ffprobeOutput
+	if err := json.Unmarshal(out, &parsed); err != nil {
+		return 0, false
+	}
+
+	programID := strings.TrimSpace(stream.ProgramID)
+	if programID != "" && programID != "0" {
+		pidNum, convErr := strconv.Atoi(programID)
+		if convErr != nil {
+			return 0, false
+		}
+		for _, p := range parsed.Programs {
+			if p.ProgramID == pidNum {
+				audioIdx := 0
+				for _, s := range p.Streams {
+					if s.CodecType == "audio" {
+						sr, _ := strconv.Atoi(s.SampleRate)
+						if audioIdx != excludeIdx && sr > 0 && s.Channels > 0 {
+							return audioIdx, true
+						}
+						audioIdx++
+					}
+				}
+			}
+		}
+		return 0, false
+	}
+
+	audioIdx := 0
+	for _, s := range parsed.Streams {
+		if s.CodecType == "audio" {
+			sr, _ := strconv.Atoi(s.SampleRate)
+			if audioIdx != excludeIdx && sr > 0 && s.Channels > 0 {
+				return audioIdx, true
+			}
+			audioIdx++
+		}
+	}
+	return 0, false
+}
+
+var (
+	outputVideoCodecRegex = regexp.MustCompile(`Stream #\d+:\d+.*?: Video:\s*([a-zA-Z0-9_]+)`)
+	outputAudioCodecRegex = regexp.MustCompile(`Stream #\d+:\d+.*?: Audio:\s*([a-zA-Z0-9_]+)`)
+	outputResRegex        = regexp.MustCompile(`\b(\d{3,4}x\d{3,4})\b`)
+)
+
+func classifyFloodKey(line string) string {
+	switch {
+	case strings.Contains(line, "non-existing PPS"):
+		return "non-existing PPS"
+	case strings.Contains(line, "non-existing SPS"):
+		return "non-existing SPS"
+	case strings.Contains(line, "decode_slice_header error"):
+		return "decode_slice_header"
+	case strings.Contains(line, "no frame!"):
+		return "no frame"
+	case strings.Contains(line, "timestamp discontinuity"):
+		return "timestamp discontinuity"
+	case strings.Contains(line, "Non-monotonic DTS"):
+		return "Non-monotonic DTS"
+	case strings.Contains(line, "data partitioning is not implemented"):
+		return "data partitioning"
+	case strings.Contains(line, "out of range"):
+		return "sps_id out of range"
+	default:
+		return ""
 	}
 }
 
-func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
-	var args []string
+func (m *Manager) pipeLogs(reader io.Reader, state *ProcessState, collector *runLogCollector) {
+	if reader == nil {
+		return
+	}
 
-	input := stream.MediaURL
+	scanner := bufio.NewScanner(reader)
+	scanner.Buffer(make([]byte, 0, 64*1024), 512*1024)
+	floodCounts := make(map[string]int)
+	inOutputSection := false
+
+	for scanner.Scan() {
+		rawText := scanner.Text()
+		text := strings.TrimSpace(rawText)
+		if text == "" {
+			continue
+		}
+
+		// Filter noisy per-segment HLS open lines and progress status lines before recording
+		if strings.HasPrefix(text, "[hls @") && strings.Contains(text, "Opening '") {
+			continue
+		}
+		if strings.HasPrefix(text, "frame=") && strings.Contains(text, "bitrate=") {
+			continue
+		}
+
+		// Track Output #0 section (FFmpeg indents child Metadata/Stream lines under Output #0)
+		if strings.HasPrefix(text, "Output #0") {
+			inOutputSection = true
+		} else if !strings.HasPrefix(rawText, " ") && !strings.HasPrefix(rawText, "\t") {
+			inOutputSection = false
+		}
+
+		if inOutputSection {
+			if vm := outputVideoCodecRegex.FindStringSubmatch(text); len(vm) == 2 {
+				codec := strings.ToLower(vm[1])
+				res := ""
+				if rm := outputResRegex.FindStringSubmatch(text); len(rm) == 2 {
+					res = rm[1]
+				}
+				state.mu.Lock()
+				state.VideoCodec = codec
+				if res != "" {
+					state.Resolution = res
+				}
+				state.mu.Unlock()
+			} else if am := outputAudioCodecRegex.FindStringSubmatch(text); len(am) == 2 {
+				codec := strings.ToLower(am[1])
+				state.mu.Lock()
+				state.AudioCodec = codec
+				state.mu.Unlock()
+			}
+		}
+
+		// Collapse repetitive high-frequency warnings so startup & error logs are preserved
+		if fk := classifyFloodKey(text); fk != "" {
+			floodCounts[fk]++
+			count := floodCounts[fk]
+			if count > 3 {
+				if count%200 == 0 {
+					state.AddLog(fmt.Sprintf("[Log Summary] Suppressed %d repeated '%s' warnings", count-3, fk))
+				}
+				continue
+			}
+		}
+
+		if collector != nil {
+			collector.Add(text)
+		}
+		state.AddLog(text)
+	}
+
+	if err := scanner.Err(); err != nil {
+		state.AddLog(fmt.Sprintf("Log scanner stopped with error: %v", err))
+	}
+}
+
+func hasQueryParam(rawURL, key string) bool {
+	idx := strings.Index(rawURL, "?")
+	if idx == -1 {
+		return false
+	}
+	prefix := key + "="
+	for _, part := range strings.Split(rawURL[idx+1:], "&") {
+		if strings.HasPrefix(part, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// prepareInputURL normalizes the stream source URL and appends protocol-appropriate
+// FFmpeg/FFprobe input parameters (localaddr, fifo_size, buffer_size, overrun_nonfatal, timeout).
+func prepareInputURL(stream *models.Stream) (preparedURL string, isUDP bool, err error) {
+	input, err := NormalizeMediaURL(stream.MediaURL)
+	if err != nil {
+		return "", false, err
+	}
+
 	var inputParams []string
-
 	fifoSize := "1000000"
 	if stream.FifoSize != "" {
 		fifoSize = stream.FifoSize
@@ -608,30 +1155,33 @@ func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
 		bufferSize = stream.BufferSize
 	}
 
-	isUDP := strings.HasPrefix(strings.ToLower(stream.MediaURL), "udp://")
+	isUDP = strings.HasPrefix(strings.ToLower(input), "udp://")
 
 	if isUDP {
 		localAddr := strings.TrimSpace(stream.LocalAddr)
 		if localAddr == "" {
 			localAddr = strings.TrimSpace(os.Getenv("IP_ADDR"))
 		}
-		if localAddr != "" && !strings.Contains(stream.MediaURL, "localaddr=") {
+		if localAddr != "" && !hasQueryParam(input, "localaddr") {
 			inputParams = append(inputParams, fmt.Sprintf("localaddr=%s", localAddr))
 		}
-		if !strings.Contains(stream.MediaURL, "fifo_size=") {
+		if !hasQueryParam(input, "fifo_size") {
 			inputParams = append(inputParams, fmt.Sprintf("fifo_size=%s", fifoSize))
 		}
-		if !strings.Contains(stream.MediaURL, "buffer_size=") {
+		if !hasQueryParam(input, "buffer_size") {
 			inputParams = append(inputParams, fmt.Sprintf("buffer_size=%s", bufferSize))
 		}
-		if !strings.Contains(stream.MediaURL, "overrun_nonfatal=") {
+		if !hasQueryParam(input, "overrun_nonfatal") {
 			inputParams = append(inputParams, "overrun_nonfatal=1")
 		}
+		if !hasQueryParam(input, "timeout") {
+			inputParams = append(inputParams, "timeout=5000000")
+		}
 	} else {
-		if stream.FifoSize != "" && !strings.Contains(stream.MediaURL, "fifo_size=") {
+		if stream.FifoSize != "" && !hasQueryParam(input, "fifo_size") {
 			inputParams = append(inputParams, fmt.Sprintf("fifo_size=%s", stream.FifoSize))
 		}
-		if stream.OverrunNonfatal && !strings.Contains(stream.MediaURL, "overrun_nonfatal=") {
+		if stream.OverrunNonfatal && !hasQueryParam(input, "overrun_nonfatal") {
 			inputParams = append(inputParams, "overrun_nonfatal=1")
 		}
 	}
@@ -644,19 +1194,39 @@ func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
 		input = fmt.Sprintf("%s%s%s", input, sep, strings.Join(inputParams, "&"))
 	}
 
-	// Global / input options
-	args = append(args, "-hide_banner", "-loglevel", "warning")
+	return input, isUDP, nil
+}
+
+func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
+	return buildFFmpegArgsWithOptions(stream, streamDir, ffmpegRunOptions{})
+}
+
+func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ffmpegRunOptions) []string {
+	var args []string
+
+	input, _, err := prepareInputURL(stream)
+	if err != nil {
+		input = stream.MediaURL
+	}
+
+	// Global / input options: info level captures mapped stream codecs without progress spam
+	args = append(args, "-hide_banner", "-nostats", "-loglevel", "info")
 
 	// Probing settings:
-	// Default to 2000000 (2s / 2MB) for single-channel SPTS streams for rapid cold-start.
-	// For MPTS multi-channel streams (ProgramID != "" && ProgramID != "0"), auto-scale default to
-	// 5000000 (5s) and 10000000 (10MB) to allow multiplexed channels time to emit SPS/PPS.
-	// Explicit stream settings (AnalyzeDuration / ProbeSize) override defaults.
+	// Default to 2000000 (2s / 2MB) for SPTS and 2000000 / 5000000 (2s / 5MB) for MPTS cold-start,
+	// escalating automatically to 5000000 / 10000000 if codec parameters are incomplete.
+	// Explicit stream settings (AnalyzeDuration / ProbeSize) or run options override defaults.
 	analyzeDuration := "2000000"
 	probeSize := "2000000"
 	if stream.ProgramID != "" && stream.ProgramID != "0" {
-		analyzeDuration = "5000000"
-		probeSize = "10000000"
+		analyzeDuration = "2000000"
+		probeSize = "5000000"
+	}
+	if opts.AnalyzeDuration != "" {
+		analyzeDuration = opts.AnalyzeDuration
+	}
+	if opts.ProbeSize != "" {
+		probeSize = opts.ProbeSize
 	}
 	if customAnalyze := strings.TrimSpace(stream.AnalyzeDuration); customAnalyze != "" {
 		analyzeDuration = customAnalyze
@@ -665,12 +1235,12 @@ func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
 		probeSize = customProbe
 	}
 
-	args = append(args, "-analyzeduration", analyzeDuration, "-probesize", probeSize)
-
-	// Socket buffer size before -i for protocols that read it via command line
-	if isUDP && !strings.Contains(input, "buffer_size=") {
-		args = append(args, "-buffer_size", bufferSize)
-	}
+	args = append(args,
+		"-analyzeduration", analyzeDuration,
+		"-probesize", probeSize,
+		"-fpsprobesize", "0",
+		"-dts_delta_threshold", "100000",
+	)
 
 	if stream.UseGPU {
 		args = append(args, "-hwaccel", "cuda")
@@ -679,20 +1249,39 @@ func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
 	// Input URL
 	args = append(args, "-i", input)
 
-	// Stream mapping
+	// Stream mapping: select primary video + audio and strip data/subtitle/broken extra PIDs
 	if stream.ProgramID != "" && stream.ProgramID != "0" {
-		args = append(args, "-map", fmt.Sprintf("0:p:%s", stream.ProgramID))
+		args = append(args, "-map", fmt.Sprintf("0:p:%s:v:0?", stream.ProgramID))
+		switch opts.AudioMode {
+		case "none":
+			args = append(args, "-an")
+		case "index":
+			args = append(args, "-map", fmt.Sprintf("0:p:%s:a:%d?", stream.ProgramID, opts.AudioStreamIdx))
+		default:
+			args = append(args, "-map", fmt.Sprintf("0:p:%s:a:0?", stream.ProgramID))
+		}
+	} else {
+		args = append(args, "-map", "0:v:0?")
+		switch opts.AudioMode {
+		case "none":
+			args = append(args, "-an")
+		case "index":
+			args = append(args, "-map", fmt.Sprintf("0:a:%d?", opts.AudioStreamIdx))
+		default:
+			args = append(args, "-map", "0:a:0?")
+		}
 	}
+	args = append(args, "-sn", "-dn", "-ignore_unknown")
 
 	// Codec copy, extradata injection for keyframe segment headers, & timestamp generation/corruption handling.
 	// -bsf:v dump_extra ensures each segment beginning with a keyframe includes SPS/PPS parameter sets,
 	// preventing decode errors (e.g. non-existing PPS 0, MEDIA_ERR_DECODE) on Apple AVPlayer and mobile decoders.
 	args = append(args, "-c", "copy", "-bsf:v", "dump_extra", "-fflags", "+genpts+discardcorrupt")
 
-	// Fast 3-second HLS segmenting for rapid cold-start and low-latency live playback.
+	// Fast 1-second initial HLS segment for rapid cold-start, transitioning to 3-second segments thereafter.
 	// temp_file: FFmpeg writes to a temp file then atomically renames to the final .m3u8,
 	// preventing IsStreamReady from reading a partially-written playlist.
-	args = append(args, "-hls_time", "3", "-hls_list_size", "10", "-hls_flags", "delete_segments+temp_file")
+	args = append(args, "-hls_init_time", "1", "-hls_time", "3", "-hls_list_size", "10", "-hls_flags", "delete_segments+temp_file")
 
 	segmentPattern := filepath.Join(streamDir, "segment_%03d.ts")
 	playlistPath := filepath.Join(streamDir, stream.Slug+".m3u8")
@@ -775,11 +1364,6 @@ func (m *Manager) checkAutoRecover() {
 
 				state.mu.Lock()
 				state.ErrorStartedAt = time.Time{}
-				state.Status = "starting"
-				if state.CancelFunc != nil && state.Pid == 0 {
-					state.CancelFunc()
-					state.CancelFunc = nil
-				}
 				state.mu.Unlock()
 
 				go m.StartStream(stream)
@@ -890,24 +1474,42 @@ func (m *Manager) StartAllAlwaysOnStreams() {
 func (m *Manager) StopAll() {
 	close(m.stopChan)
 	m.mu.Lock()
-	defer m.mu.Unlock()
-
+	type stopTarget struct {
+		slug   string
+		pid    int
+		cancel context.CancelFunc
+		done   chan struct{}
+	}
+	var targets []stopTarget
 	for slug, state := range m.processes {
 		state.mu.Lock()
 		pid := state.Pid
-		if state.CancelFunc != nil {
-			state.CancelFunc()
-			state.CancelFunc = nil
-		}
+		cancel := state.CancelFunc
+		done := state.loopDone
+		state.generation++
+		state.CancelFunc = nil
 		state.Pid = 0
 		state.Status = "stopped"
 		state.mu.Unlock()
+		targets = append(targets, stopTarget{slug: slug, pid: pid, cancel: cancel, done: done})
+	}
+	m.mu.Unlock()
 
-		if pid > 0 {
-			killProcessTree(pid)
+	for _, t := range targets {
+		if t.cancel != nil {
+			t.cancel()
 		}
-		killStreamProcessesBySlug(slug)
-		m.cleanupStreamDir(slug)
+		if t.pid > 0 {
+			killProcessTree(t.pid)
+		}
+		killStreamProcessesBySlug(t.slug)
+		if t.done != nil {
+			select {
+			case <-t.done:
+			case <-time.After(2 * time.Second):
+			}
+		}
+		m.cleanupStreamDir(t.slug)
 	}
 }
 
@@ -972,34 +1574,56 @@ func (m *Manager) IsStreamReady(slug string) (ready bool, shouldInjectDiscontinu
 	now := time.Now()
 	if state.ColdStarting {
 		// Very first time real segments are detected after this cold-start.
-		// Open a 10-second window during which we inject #EXT-X-DISCONTINUITY
-		// so players switch seamlessly from the loading bumper to the live stream.
+		// Freeze sequence offset beyond any loading bumper segments already served,
+		// and open a 10-second discontinuity transition window if a bumper was served.
 		state.ColdStarting = false
-		state.TransitionUntil = now.Add(10 * time.Second)
+		if state.BumperNextSeq > 0 {
+			state.LiveSeqOffset = state.BumperNextSeq
+			state.TransitionUntil = now.Add(10 * time.Second)
+		}
 	}
 
 	shouldDiscontinuity := !state.TransitionUntil.IsZero() && now.Before(state.TransitionUntil)
 	return true, shouldDiscontinuity
 }
 
-// WaitForStreamReady polls until the stream has written its playlist and at least one segment, or until timeout.
-// Uses a tight poll interval to detect stream readiness as fast as possible for seamless cold-start transitions.
-func (m *Manager) WaitForStreamReady(slug string, timeout time.Duration) (ready bool, shouldDiscontinuity bool) {
-	deadline := time.Now().Add(timeout)
+// WaitForStreamReady polls until the stream has written its playlist and at least one segment,
+// or until timeout/context cancellation/error.
+func (m *Manager) WaitForStreamReady(ctx context.Context, slug string, timeout time.Duration) (ready bool, shouldDiscontinuity bool) {
+	if ready, disc := m.IsStreamReady(slug); ready {
+		return true, disc
+	}
+	status, _ := m.GetStreamState(slug)
+	if status == "error" || status == "stopped" {
+		return false, false
+	}
+
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
 	for {
-		ready, disc := m.IsStreamReady(slug)
-		if ready {
-			return true, disc
-		}
-		if time.Now().After(deadline) {
+		select {
+		case <-ctx.Done():
 			return false, false
+		case <-timer.C:
+			return false, false
+		case <-ticker.C:
+			if ready, disc := m.IsStreamReady(slug); ready {
+				return true, disc
+			}
+			status, _ := m.GetStreamState(slug)
+			if status == "error" || status == "stopped" {
+				return false, false
+			}
 		}
-		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-// GenerateDynamicLoadingPlaylist generates an RFC 8216 compliant dynamic HLS playlist pointing to the loading bumper
-// with an advancing media sequence and multi-segment buffer to prevent player stall during cold start.
+// GenerateDynamicLoadingPlaylist generates an RFC 8216 compliant HLS playlist pointing to the loading bumper
+// with an advancing media sequence so players do not stall after 6 seconds, and records the highest served
+// sequence so live transition shifts MEDIA-SEQUENCE strictly forward.
 func (m *Manager) GenerateDynamicLoadingPlaylist(slug string) string {
 	m.mu.RLock()
 	state := m.processes[slug]
@@ -1007,14 +1631,46 @@ func (m *Manager) GenerateDynamicLoadingPlaylist(slug string) string {
 
 	seq := 0
 	if state != nil {
-		state.mu.RLock()
+		state.mu.Lock()
 		if !state.StartedAt.IsZero() {
 			seq = int(time.Since(state.StartedAt).Seconds() / 2)
 		}
-		state.mu.RUnlock()
+		if endSeq := seq + 3; endSeq > state.BumperNextSeq {
+			state.BumperNextSeq = endSeq
+		}
+		state.mu.Unlock()
 	}
 
-	return fmt.Sprintf("#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXTINF:2.000000,\n/stream/%s/loading.ts\n#EXTINF:2.000000,\n/stream/%s/loading.ts\n#EXTINF:2.000000,\n/stream/%s/loading.ts\n", seq, slug, slug, slug)
+	return fmt.Sprintf(
+		"#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:%d\n#EXTINF:2.000000,\n/stream/%s/loading.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.000000,\n/stream/%s/loading.ts\n#EXT-X-DISCONTINUITY\n#EXTINF:2.000000,\n/stream/%s/loading.ts\n",
+		seq, slug, slug, slug,
+	)
+}
+
+// PrepareLivePlaylist applies any loading-bumper sequence offset and initial discontinuity marker
+// so live FFmpeg segments never collide with previously served loading.ts media sequence numbers.
+func (m *Manager) PrepareLivePlaylist(slug, content string, shouldDiscontinuity bool) string {
+	offset := m.GetLiveSeqOffset(slug)
+	if offset > 0 {
+		lines := strings.Split(content, "\n")
+		for i, line := range lines {
+			if strings.HasPrefix(line, "#EXT-X-MEDIA-SEQUENCE:") {
+				valStr := strings.TrimSpace(strings.TrimPrefix(line, "#EXT-X-MEDIA-SEQUENCE:"))
+				if baseSeq, err := strconv.Atoi(valStr); err == nil {
+					lines[i] = fmt.Sprintf("#EXT-X-MEDIA-SEQUENCE:%d", baseSeq+offset)
+				}
+				break
+			}
+		}
+		content = strings.Join(lines, "\n")
+	}
+
+	if shouldDiscontinuity && !strings.Contains(content, "#EXT-X-DISCONTINUITY") {
+		if idx := strings.Index(content, "#EXTINF"); idx != -1 {
+			content = content[:idx] + "#EXT-X-DISCONTINUITY\n" + content[idx:]
+		}
+	}
+	return content
 }
 
 // GenerateLoadingPlaylist generates a fallback HLS playlist

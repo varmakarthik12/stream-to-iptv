@@ -13,6 +13,31 @@ import (
 	"github.com/go-chi/chi/v5"
 )
 
+func (h *APIHandler) enrichStreamRuntimeFields(st *models.Stream, baseURL string, token string) {
+	info := h.streamMgr.GetStreamRuntimeInfo(st.Slug)
+	st.Status = info.Status
+	st.ErrorMessage = info.ErrorMessage
+	st.VideoCodec = info.VideoCodec
+	st.AudioCodec = info.AudioCodec
+	st.Resolution = info.Resolution
+	st.PlaybackURL = iptv.GetPlaybackURL(baseURL, st.Slug, token)
+	h.resolveStreamLogo(st, baseURL)
+}
+
+func streamPlaybackConfigChanged(a, b *models.Stream) bool {
+	return a.Slug != b.Slug ||
+		a.MediaURL != b.MediaURL ||
+		a.Mode != b.Mode ||
+		a.ProgramID != b.ProgramID ||
+		a.LocalAddr != b.LocalAddr ||
+		a.BufferSize != b.BufferSize ||
+		a.FifoSize != b.FifoSize ||
+		a.AnalyzeDuration != b.AnalyzeDuration ||
+		a.ProbeSize != b.ProbeSize ||
+		a.UseGPU != b.UseGPU ||
+		a.OverrunNonfatal != b.OverrunNonfatal
+}
+
 func (h *APIHandler) ListStreams(w http.ResponseWriter, r *http.Request) {
 	streams, err := h.repo.GetAllStreams()
 	if err != nil {
@@ -28,10 +53,7 @@ func (h *APIHandler) ListStreams(w http.ResponseWriter, r *http.Request) {
 	token := settings["iptv_token"]
 
 	for i := range streams {
-		streams[i].Status = h.streamMgr.GetStreamStatus(streams[i].Slug)
-		streams[i].ErrorMessage = h.streamMgr.GetStreamErrorMessage(streams[i].Slug)
-		streams[i].PlaybackURL = iptv.GetPlaybackURL(baseURL, streams[i].Slug, token)
-		h.resolveStreamLogo(&streams[i], baseURL)
+		h.enrichStreamRuntimeFields(&streams[i], baseURL, token)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -53,10 +75,7 @@ func (h *APIHandler) GetStream(w http.ResponseWriter, r *http.Request) {
 	}
 	token := settings["iptv_token"]
 
-	st.Status = h.streamMgr.GetStreamStatus(st.Slug)
-	st.ErrorMessage = h.streamMgr.GetStreamErrorMessage(st.Slug)
-	st.PlaybackURL = iptv.GetPlaybackURL(baseURL, st.Slug, token)
-	h.resolveStreamLogo(st, baseURL)
+	h.enrichStreamRuntimeFields(st, baseURL, token)
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(st)
@@ -73,6 +92,12 @@ func (h *APIHandler) CreateStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Stream name and media URL are required", http.StatusBadRequest)
 		return
 	}
+	normalizedURL, urlErr := stream.NormalizeMediaURL(st.MediaURL)
+	if urlErr != nil {
+		http.Error(w, urlErr.Error(), http.StatusBadRequest)
+		return
+	}
+	st.MediaURL = normalizedURL
 
 	if st.Slug == "" {
 		st.Slug = stream.Slugify(st.Name)
@@ -145,6 +170,12 @@ func (h *APIHandler) UpdateStream(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Stream name and media URL are required", http.StatusBadRequest)
 		return
 	}
+	normalizedURL, urlErr := stream.NormalizeMediaURL(st.MediaURL)
+	if urlErr != nil {
+		http.Error(w, urlErr.Error(), http.StatusBadRequest)
+		return
+	}
+	st.MediaURL = normalizedURL
 
 	if st.Slug == "" {
 		st.Slug = existing.Slug
@@ -168,8 +199,8 @@ func (h *APIHandler) UpdateStream(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Restart stream if it was running or switched to always_on
-	if existing.Slug != st.Slug || !st.Enabled {
+	// Stop existing FFmpeg process if stream was disabled, renamed, or playback settings changed
+	if !st.Enabled || streamPlaybackConfigChanged(existing, &st) {
 		h.streamMgr.StopStream(existing.Slug)
 	}
 	if st.Enabled && st.Mode == "always_on" {

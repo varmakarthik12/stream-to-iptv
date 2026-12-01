@@ -93,6 +93,9 @@ type Stream struct {
 	Status           string            `json:"status,omitempty"` // idle, running, starting, error, stopped
 	ErrorMessage     string            `json:"error_message,omitempty"`
 	PlaybackURL      string            `json:"playback_url,omitempty"`
+	VideoCodec       string            `json:"video_codec,omitempty"`
+	AudioCodec       string            `json:"audio_codec,omitempty"`
+	Resolution       string            `json:"resolution,omitempty"`
 }
 
 type StreamLogEntry struct {

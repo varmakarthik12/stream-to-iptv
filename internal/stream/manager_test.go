@@ -1,7 +1,9 @@
 package stream
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -148,15 +150,38 @@ func TestBuildFFmpegArgs_ProbingSettings(t *testing.T) {
 		t.Errorf("Expected SPTS stream to default to 2000000/2000000, got: %s", sptsArgs)
 	}
 
-	// 2. MPTS stream with ProgramID -> auto-scaled defaults (5000000 / 10000000)
+	// 2. MPTS stream with ProgramID -> fast Tier-1 defaults (2000000 / 5000000) and clean A/V map
 	mptsStream := &models.Stream{
 		Slug:      "mpts-stream",
 		MediaURL:  "udp://239.239.10.3:5555",
 		ProgramID: "10303",
 	}
 	mptsArgs := strings.Join(buildFFmpegArgs(mptsStream, tempDir), " ")
-	if !strings.Contains(mptsArgs, "-analyzeduration 5000000 -probesize 10000000") {
-		t.Errorf("Expected MPTS stream to auto-scale to 5000000/10000000, got: %s", mptsArgs)
+	if !strings.Contains(mptsArgs, "-analyzeduration 2000000 -probesize 5000000") {
+		t.Errorf("Expected MPTS stream to default to fast Tier-1 2000000/5000000, got: %s", mptsArgs)
+	}
+	if !strings.Contains(mptsArgs, "-map 0:p:10303:v:0? -map 0:p:10303:a:0? -sn -dn -ignore_unknown") {
+		t.Errorf("Expected MPTS stream to map primary video/audio cleanly, got: %s", mptsArgs)
+	}
+	if !strings.Contains(mptsArgs, "-hls_init_time 1 -hls_time 3") {
+		t.Errorf("Expected -hls_init_time 1 -hls_time 3 for rapid cold start, got: %s", mptsArgs)
+	}
+	if !strings.Contains(mptsArgs, "timeout=5000000") {
+		t.Errorf("Expected UDP timeout=5000000, got: %s", mptsArgs)
+	}
+
+	// 2b. Tier-2 escalated probe and audio fallback options
+	escalatedArgs := strings.Join(buildFFmpegArgsWithOptions(mptsStream, tempDir, ffmpegRunOptions{
+		AnalyzeDuration: "5000000",
+		ProbeSize:       "10000000",
+		AudioMode:       "index",
+		AudioStreamIdx:  1,
+	}), " ")
+	if !strings.Contains(escalatedArgs, "-analyzeduration 5000000 -probesize 10000000") {
+		t.Errorf("Expected Tier-2 probe escalation 5000000/10000000, got: %s", escalatedArgs)
+	}
+	if !strings.Contains(escalatedArgs, "-map 0:p:10303:v:0? -map 0:p:10303:a:1?") {
+		t.Errorf("Expected audio stream index 1 mapping, got: %s", escalatedArgs)
 	}
 
 	// 3. Stream with explicit custom overrides -> overrides defaults
@@ -170,6 +195,63 @@ func TestBuildFFmpegArgs_ProbingSettings(t *testing.T) {
 	customArgs := strings.Join(buildFFmpegArgs(customStream, tempDir), " ")
 	if !strings.Contains(customArgs, "-analyzeduration 8000000 -probesize 16000000") {
 		t.Errorf("Expected custom overrides to take precedence, got: %s", customArgs)
+	}
+}
+
+func TestNormalizeMediaURL(t *testing.T) {
+	cases := []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{"udp://239.239.10.4:5555", "udp://239.239.10.4:5555", false},
+		{"udp:.//239.239.10.4:5555", "udp://239.239.10.4:5555", false},
+		{"udp:239.239.2.3:5000", "udp://239.239.2.3:5000", false},
+		{"udp:://239.239.2.3:5000", "udp://239.239.2.3:5000", false},
+		{"239.239.10.7:5555", "udp://239.239.10.7:5555", false},
+		{"http://example.com/live.m3u8", "http://example.com/live.m3u8", false},
+		{"udp", "", true},
+		{"udp://", "", true},
+		{"udp:///", "", true},
+		{"udp://?fifo_size=100", "", true},
+		{"http:///", "", true},
+		{"   ", "", true},
+	}
+
+	for _, tc := range cases {
+		got, err := NormalizeMediaURL(tc.in)
+		if (err != nil) != tc.wantErr {
+			t.Errorf("NormalizeMediaURL(%q) err=%v, wantErr=%v", tc.in, err, tc.wantErr)
+			continue
+		}
+		if got != tc.want {
+			t.Errorf("NormalizeMediaURL(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestPrepareInputURL(t *testing.T) {
+	t.Setenv("IP_ADDR", "10.18.18.180")
+	udpStream := &models.Stream{
+		MediaURL:   "239.239.10.4:5555?rw_timeout=1000",
+		BufferSize: "2000000",
+		FifoSize:   "500000",
+	}
+	prepared, isUDP, err := prepareInputURL(udpStream)
+	if err != nil {
+		t.Fatalf("prepareInputURL failed: %v", err)
+	}
+	if !isUDP {
+		t.Fatalf("Expected isUDP=true for multicast IPv4 input")
+	}
+	for _, want := range []string{"udp://239.239.10.4:5555?rw_timeout=1000", "localaddr=10.18.18.180", "fifo_size=500000", "buffer_size=2000000", "overrun_nonfatal=1", "timeout=5000000"} {
+		if !strings.Contains(prepared, want) {
+			t.Errorf("Expected prepared URL to contain %q, got %q", want, prepared)
+		}
+	}
+
+	if _, _, err := prepareInputURL(&models.Stream{MediaURL: "udp://"}); err == nil {
+		t.Fatalf("Expected error for incomplete media URL")
 	}
 }
 
@@ -240,6 +322,7 @@ func TestOnDemandStream_IdleAndAutoRecover(t *testing.T) {
 
 	repo := repository.NewRepository(database)
 	mgr := NewManager(repo)
+	defer mgr.StopAll()
 
 	// Create on-demand stream
 	stream := &models.Stream{
@@ -303,6 +386,207 @@ func TestOnDemandStream_IdleAndAutoRecover(t *testing.T) {
 	if errMsg != "" {
 		t.Errorf("Expected ErrorMessage to be empty after StopStream, got: %s", errMsg)
 	}
+}
+
+func TestFFmpegRealPipeline_CodecDetectionAndFastStartup(t *testing.T) {
+	ffmpegBin := ResolveSystemFFmpeg()
+	if _, err := exec.LookPath(ffmpegBin); err != nil && !fileExistsAndExec(ffmpegBin) {
+		t.Skip("ffmpeg not installed in test environment")
+	}
+
+	tempDir := t.TempDir()
+	database, err := db.InitDB(tempDir)
+	if err != nil {
+		t.Fatalf("Failed to init DB: %v", err)
+	}
+	defer database.Close()
+
+	// Create a real synthetic MPEG-TS source clip (4s, 640x360 H.264 + AAC)
+	inputTS := filepath.Join(tempDir, "sample.ts")
+	genCmd := exec.Command(ffmpegBin,
+		"-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=1000:sample_rate=48000",
+		"-t", "4", "-c:v", "libx264", "-g", "25", "-c:a", "aac",
+		"-f", "mpegts", inputTS,
+	)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg lacks libx264/aac/lavfi support for synthetic TS test: %v (%s)", err, string(out))
+	}
+
+	repo := repository.NewRepository(database)
+	mgr := NewManager(repo)
+	defer mgr.StopAll()
+
+	st := &models.Stream{
+		Name:     "Synthetic Live Test",
+		Slug:     "synthetic-live-test",
+		MediaURL: inputTS,
+		Mode:     "ondemand",
+		Enabled:  true,
+	}
+	if _, err := repo.CreateStream(st); err != nil {
+		t.Fatalf("CreateStream failed: %v", err)
+	}
+
+	start := time.Now()
+	if err := mgr.StartStream(st); err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+
+	ready, _ := mgr.WaitForStreamReady(context.Background(), st.Slug, 6*time.Second)
+	elapsed := time.Since(start)
+	if !ready {
+		logs := mgr.GetStreamLogs(st.Slug)
+		t.Fatalf("Expected synthetic stream to become ready within 6s; logs=%+v", logs)
+	}
+	t.Logf("Synthetic stream became ready in %v", elapsed)
+
+	// Allow Output #0 info lines to flush into state
+	time.Sleep(150 * time.Millisecond)
+	info := mgr.GetStreamRuntimeInfo(st.Slug)
+	if info.VideoCodec != "h264" {
+		t.Errorf("Expected detected video codec 'h264', got %q", info.VideoCodec)
+	}
+	if info.AudioCodec != "aac" {
+		t.Errorf("Expected detected audio codec 'aac', got %q", info.AudioCodec)
+	}
+	if info.Resolution != "640x360" {
+		t.Errorf("Expected detected resolution '640x360', got %q", info.Resolution)
+	}
+
+	mgr.StopStream(st.Slug)
+}
+
+func TestDiagnosticErrorFormattingAndFloodControl(t *testing.T) {
+	if msg := formatFFmpegExitError(nil, []string{"[udp] Operation timed out"}); !strings.Contains(msg, "timed out") {
+		t.Errorf("Expected UDP timeout formatting, got %q", msg)
+	}
+	if msg := formatFFmpegExitError(nil, []string{"[hls] sample rate not set"}); !strings.Contains(msg, "sample rate") {
+		t.Errorf("Expected sample rate formatting, got %q", msg)
+	}
+	if key := classifyFloodKey("[h264 @ 0x1] non-existing PPS 0 referenced"); key == "" {
+		t.Errorf("Expected non-existing PPS to be classified for flood control")
+	}
+
+	if !hasProbeFailure([]string{"Could not find codec parameters for stream 0"}) {
+		t.Errorf("Expected hasProbeFailure to detect missing codec parameters")
+	}
+	if !hasHeaderAudioFailure([]string{"[mpegts] sample rate not set"}) {
+		t.Errorf("Expected hasHeaderAudioFailure to detect sample rate error")
+	}
+	if hasHeaderAudioFailure([]string{"[hls] Could not write header for output file #0"}) {
+		t.Errorf("Expected video-only Could not write header without audio context to return false")
+	}
+	if !hasHeaderAudioFailure([]string{"Stream #0:1: Audio: aac, 48000 Hz", "[hls] Could not write header for output file #0"}) {
+		t.Errorf("Expected Could not write header with Audio stream present to return true")
+	}
+}
+
+func TestRunLogCollector_SlidingTailWindow(t *testing.T) {
+	c := &runLogCollector{}
+	for i := 0; i < 300; i++ {
+		c.Add("x_" + time.Unix(int64(i), 0).UTC().Format("15:04:05"))
+	}
+	snap := c.Snapshot()
+	if len(snap) != maxCollectorLines {
+		t.Fatalf("Expected sliding tail cap %d, got %d", maxCollectorLines, len(snap))
+	}
+	lastWant := "x_" + time.Unix(299, 0).UTC().Format("15:04:05")
+	if snap[len(snap)-1] != lastWant {
+		t.Errorf("Expected tail element %q, got %q", lastWant, snap[len(snap)-1])
+	}
+}
+
+func TestPipeLogs_OutputCodecParsingAndSectionReset(t *testing.T) {
+	mgr := &Manager{processes: make(map[string]*ProcessState)}
+	state := mgr.getOrCreateState(&models.Stream{ID: "1", Slug: "codec-parse"})
+	collector := &runLogCollector{}
+
+	ffmpegStderr := strings.Join([]string{
+		"Input #0, mpegts, from 'udp://239.1.1.1:5000':",
+		"  Stream #0:0: Video: mpeg2video, yuv420p, 720x576",
+		"  Stream #0:1: Audio: mp2, 48000 Hz, stereo",
+		"Output #0, hls, to 'out.m3u8':",
+		"  Metadata:",
+		"    encoder         : Lavf",
+		"  Stream #0:0: Video: h264 (High), yuv420p, 1920x1080 [SAR 1:1 DAR 16:9]",
+		"  Stream #0:1: Audio: aac (LC), 48000 Hz, stereo",
+		"Stream mapping:",
+		"  Stream #0:0 -> #0:0 (copy)",
+		"[hls @ 0x1] Opening 'segment_000.ts' for writing",
+		"frame=  120 fps= 25 q=-1.0 size=N/A time=00:00:04.80 bitrate=N/A speed=1.0x",
+		"Connection timed out",
+	}, "\n")
+
+	mgr.pipeLogs(strings.NewReader(ffmpegStderr), state, collector)
+
+	info := mgr.GetStreamRuntimeInfo("codec-parse")
+	if info.VideoCodec != "h264" || info.AudioCodec != "aac" || info.Resolution != "1920x1080" {
+		t.Errorf("Expected Output #0 codecs h264/aac/1920x1080, got %+v", info)
+	}
+	snap := collector.Snapshot()
+	for _, l := range snap {
+		if strings.Contains(l, "Opening 'segment_000.ts'") || strings.HasPrefix(l, "frame=") {
+			t.Errorf("Expected filtered progress/segment line not to pollute collector: %q", l)
+		}
+	}
+	if len(snap) == 0 || snap[len(snap)-1] != "Connection timed out" {
+		t.Errorf("Expected collector to preserve fatal tail line, got %+v", snap)
+	}
+}
+
+func TestPrepareLivePlaylist_AvoidsSequenceCollision(t *testing.T) {
+	mgr := &Manager{processes: make(map[string]*ProcessState)}
+	state := mgr.getOrCreateState(&models.Stream{ID: "1", Slug: "bumper-test"})
+	state.StartedAt = time.Now()
+	state.ColdStarting = true
+
+	bumper := mgr.GenerateDynamicLoadingPlaylist("bumper-test")
+	if !strings.Contains(bumper, "#EXT-X-MEDIA-SEQUENCE:0") {
+		t.Fatalf("Expected bumper media sequence 0, got:\n%s", bumper)
+	}
+
+	state.mu.Lock()
+	state.ColdStarting = false
+	state.LiveSeqOffset = state.BumperNextSeq
+	state.mu.Unlock()
+
+	rawLive := "#EXTM3U\n#EXT-X-VERSION:3\n#EXT-X-TARGETDURATION:3\n#EXT-X-MEDIA-SEQUENCE:0\n#EXTINF:3.000000,\nsegment_000.ts\n"
+	out := mgr.PrepareLivePlaylist("bumper-test", rawLive, true)
+	if !strings.Contains(out, "#EXT-X-MEDIA-SEQUENCE:3") {
+		t.Errorf("Expected shifted media sequence >= 3 after 3 bumper segments, got:\n%s", out)
+	}
+	if !strings.Contains(out, "#EXT-X-DISCONTINUITY") {
+		t.Errorf("Expected discontinuity tag in transitioned playlist, got:\n%s", out)
+	}
+}
+
+func TestStartStream_GenerationPreventsSupersededCleanup(t *testing.T) {
+	mgr := &Manager{processes: make(map[string]*ProcessState)}
+	st := &models.Stream{ID: "g1", Slug: "gen-test"}
+	state := mgr.getOrCreateState(st)
+
+	// Simulate an active running loop on generation 1 with Pid == 0 (e.g. probing/sleeping)
+	done1 := make(chan struct{})
+	state.mu.Lock()
+	state.Status = "starting"
+	state.generation = 1
+	state.loopDone = done1
+	state.Pid = 0
+	state.CancelFunc = func() {}
+	state.mu.Unlock()
+
+	// Calling StartStream again while generation 1 is active in 'starting' must be a no-op
+	if err := mgr.StartStream(st); err != nil {
+		t.Fatalf("StartStream returned unexpected error: %v", err)
+	}
+	state.mu.RLock()
+	genAfterDup := state.generation
+	state.mu.RUnlock()
+	if genAfterDup != 1 {
+		t.Errorf("Expected duplicate StartStream while starting (Pid==0, loopDone!=nil) to be ignored, gen=%d", genAfterDup)
+	}
+	close(done1)
 }
 
 

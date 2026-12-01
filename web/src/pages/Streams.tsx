@@ -450,6 +450,11 @@ export const Streams: React.FC = () => {
                               {st.error_message}
                             </p>
                           )}
+                          {(st.video_codec || st.audio_codec) && isRunning && (
+                            <p className="text-[10px] text-slate-500 font-mono truncate max-w-[140px] mt-0.5">
+                              {[st.video_codec, st.audio_codec, st.resolution].filter(Boolean).join(' · ')}
+                            </p>
+                          )}
                         </td>
 
                         {/* Actions Column */}
@@ -517,17 +522,41 @@ export const Streams: React.FC = () => {
       </div>
 
       {/* Modals */}
-      {playingStream && (
-        <StreamPlayerModal
-          stream={playingStream}
-          onClose={() => {
-            setPlayingStream(null);
-            if (location.pathname.includes('/play')) {
-              navigate('/streams', { replace: true });
+      {playingStream && (() => {
+        const list = sortedAndFilteredStreams.length > 0 ? sortedAndFilteredStreams : streams;
+        const idx = list.findIndex((s) => s.id === playingStream.id);
+        const hasPrevNext = list.length > 1 && idx !== -1;
+        return (
+          <StreamPlayerModal
+            stream={playingStream}
+            onClose={() => {
+              setPlayingStream(null);
+              if (location.pathname.includes('/play')) {
+                navigate('/streams', { replace: true });
+              }
+            }}
+            onPrevChannel={
+              hasPrevNext
+                ? () => {
+                    const prev = list[(idx - 1 + list.length) % list.length];
+                    navigate(`/streams/${prev.id}/play`, { replace: true });
+                  }
+                : undefined
             }
-          }}
-        />
-      )}
+            onNextChannel={
+              hasPrevNext
+                ? () => {
+                    const next = list[(idx + 1) % list.length];
+                    navigate(`/streams/${next.id}/play`, { replace: true });
+                  }
+                : undefined
+            }
+            onViewLogs={(st) => {
+              navigate(`/streams/${st.id}/logs`);
+            }}
+          />
+        );
+      })()}
 
       {editingStream !== undefined && (
         <StreamEditorModal

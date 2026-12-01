@@ -9,6 +9,17 @@
   }
 }
 
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  background-color: rgba(0, 0, 0, 0.85);
+  backdrop-filter: blur(4px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
 /* Custom scrollbar for logs and long tables */
 ::-webkit-scrollbar {
   width: 8px;

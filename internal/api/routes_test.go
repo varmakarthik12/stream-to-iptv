@@ -34,6 +34,7 @@ func setupTestApp(t *testing.T) (chi.Router, *repository.Repository, *stream.Man
 	_ = stream.EnsureLoadingBumper(tempDir)
 
 	streamMgr := stream.NewManager(repo)
+	t.Cleanup(streamMgr.StopAll)
 	epgService := iptv.NewEPGService(repo)
 	m3uService := iptv.NewM3UService(repo)
 
@@ -46,13 +47,13 @@ func setupTestApp(t *testing.T) (chi.Router, *repository.Repository, *stream.Man
 func TestColdStartHLSAndLoadingBumper(t *testing.T) {
 	router, repo, _, tempDir := setupTestApp(t)
 
-	// Create a test stream in repo
+	// Create a test stream in repo pointing at a missing local file so FFmpeg exits deterministically in milliseconds
 	st := &models.Stream{
-		Name:      "Test Channel",
-		Slug:      "test-channel",
-		MediaURL:  "http://example.com/live.ts",
-		Mode:      "on_demand",
-		Enabled:   true,
+		Name:        "Test Channel",
+		Slug:        "test-channel",
+		MediaURL:    filepath.Join(tempDir, "nonexistent-coldstart.ts"),
+		Mode:        "on_demand",
+		Enabled:     true,
 		AutoRecover: true,
 	}
 	if _, err := repo.CreateStream(st); err != nil {
@@ -74,6 +75,41 @@ func TestColdStartHLSAndLoadingBumper(t *testing.T) {
 	}
 	if !strings.Contains(body, "#EXT-X-TARGETDURATION:2") {
 		t.Fatalf("Expected target duration 2 in loading manifest, got:\n%s", body)
+	}
+	if !strings.Contains(body, "#EXT-X-MEDIA-SEQUENCE:0") {
+		t.Fatalf("Expected loading manifest sequence to stay at 0, got:\n%s", body)
+	}
+	if !strings.Contains(body, "#EXT-X-DISCONTINUITY") {
+		t.Fatalf("Expected #EXT-X-DISCONTINUITY between repeated loading.ts entries, got:\n%s", body)
+	}
+
+	// 1b. HEAD request returns headers with empty body
+	reqHead := httptest.NewRequest("HEAD", "/stream/test-channel/test-channel.m3u8", nil)
+	recHead := httptest.NewRecorder()
+	router.ServeHTTP(recHead, reqHead)
+	if recHead.Code != http.StatusOK {
+		t.Fatalf("Expected HTTP 200 on HEAD manifest, got %d", recHead.Code)
+	}
+	if recHead.Body.Len() != 0 {
+		t.Fatalf("Expected empty body on HEAD manifest, got %d bytes", recHead.Body.Len())
+	}
+
+	// 1c. Preview requests (?preview=1) must NOT serve fake loading.ts when stream has errored
+	reqPreviewErr := httptest.NewRequest("GET", "/stream/test-channel/test-channel.m3u8?preview=1", nil)
+	recPreviewErr := httptest.NewRecorder()
+	router.ServeHTTP(recPreviewErr, reqPreviewErr)
+	if recPreviewErr.Code != http.StatusBadGateway && recPreviewErr.Code != http.StatusServiceUnavailable {
+		t.Fatalf("Expected 502 or 503 when preview requests non-ready stream, got %d (%s)", recPreviewErr.Code, recPreviewErr.Body.String())
+	}
+	if strings.Contains(recPreviewErr.Body.String(), "loading.ts") {
+		t.Fatalf("Expected preview endpoint to never return loading.ts placeholder")
+	}
+	var previewPayload map[string]string
+	if err := json.NewDecoder(recPreviewErr.Body).Decode(&previewPayload); err != nil {
+		t.Fatalf("Expected JSON error payload from preview endpoint, got %v", err)
+	}
+	if previewPayload["status"] == "" {
+		t.Fatalf("Expected status field in preview JSON payload, got %+v", previewPayload)
 	}
 
 	// 2. Request the loading bumper segment
@@ -111,8 +147,25 @@ func TestColdStartHLSAndLoadingBumper(t *testing.T) {
 	if !strings.Contains(liveBody, "#EXT-X-DISCONTINUITY") {
 		t.Fatalf("Expected #EXT-X-DISCONTINUITY during cold-start transition, got:\n%s", liveBody)
 	}
+	if !strings.Contains(liveBody, "#EXT-X-MEDIA-SEQUENCE:3") {
+		t.Fatalf("Expected live manifest media sequence offset past bumper segments, got:\n%s", liveBody)
+	}
 	if !strings.Contains(liveBody, "segment_000.ts") {
 		t.Fatalf("Expected segment_000.ts in live manifest, got:\n%s", liveBody)
+	}
+
+	// 3b. Serve generated TS segment with no-store cache header
+	reqSeg := httptest.NewRequest("GET", "/stream/test-channel/segment_000.ts", nil)
+	recSeg := httptest.NewRecorder()
+	router.ServeHTTP(recSeg, reqSeg)
+	if recSeg.Code != http.StatusOK {
+		t.Fatalf("Expected HTTP 200 for segment_000.ts, got %d", recSeg.Code)
+	}
+	if recSeg.Header().Get("Content-Type") != "video/mp2t" {
+		t.Fatalf("Expected video/mp2t content type for segment_000.ts, got %s", recSeg.Header().Get("Content-Type"))
+	}
+	if recSeg.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("Expected Cache-Control: no-store for segment_000.ts, got %q", recSeg.Header().Get("Cache-Control"))
 	}
 
 	// 4. Request for non-existent channel must return 404
@@ -228,6 +281,46 @@ func TestStreamLogoResolution(t *testing.T) {
 	}
 	if !found {
 		t.Fatalf("Stream logo-test-channel not found in response")
+	}
+}
+
+func TestCreateStream_URLValidation(t *testing.T) {
+	router, repo, _, _ := setupTestApp(t)
+
+	user, err := repo.CreateUser("val-admin", "password123")
+	if err != nil {
+		t.Fatalf("CreateUser failed: %v", err)
+	}
+	token, err := createToken(user.ID, user.Username)
+	if err != nil {
+		t.Fatalf("createToken failed: %v", err)
+	}
+
+	// Incomplete URL must return 400
+	badReq := httptest.NewRequest("POST", "/api/streams", strings.NewReader(`{"name":"Bad","media_url":"udp:///"}`))
+	badReq.Header.Set("Authorization", "Bearer "+token)
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	router.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("Expected HTTP 400 for invalid media_url, got %d (%s)", badRec.Code, badRec.Body.String())
+	}
+
+	// Typo URL should normalize cleanly on create
+	okReq := httptest.NewRequest("POST", "/api/streams", strings.NewReader(`{"name":"Good Typo","media_url":"udp:.//239.1.2.3:5000","mode":"ondemand","enabled":true}`))
+	okReq.Header.Set("Authorization", "Bearer "+token)
+	okReq.Header.Set("Content-Type", "application/json")
+	okRec := httptest.NewRecorder()
+	router.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusCreated {
+		t.Fatalf("Expected HTTP 201 for normalized media_url, got %d (%s)", okRec.Code, okRec.Body.String())
+	}
+	var created models.Stream
+	if err := json.NewDecoder(okRec.Body).Decode(&created); err != nil {
+		t.Fatalf("Decode failed: %v", err)
+	}
+	if created.MediaURL != "udp://239.1.2.3:5000" {
+		t.Errorf("Expected normalized media_url udp://239.1.2.3:5000, got %q", created.MediaURL)
 	}
 }
 

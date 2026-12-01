@@ -82,6 +82,9 @@ export interface Stream {
   status?: 'idle' | 'starting' | 'running' | 'error' | 'stopped';
   error_message?: string;
   playback_url?: string;
+  video_codec?: string;
+  audio_codec?: string;
+  resolution?: string;
 }
 
 export interface StreamLogEntry {

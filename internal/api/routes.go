@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -188,32 +189,59 @@ func RegisterRoutes(
 			w.Header().Set("Pragma", "no-cache")
 			w.Header().Set("Expires", "0")
 
-			// Wait up to 8 seconds for the stream to become ready during cold-start.
-			// On fast sources FFmpeg produces the first segment well within this window,
-			// giving a fully seamless transition. On slower sources the player falls back
-			// to the loading bumper and re-polls every 2s until FFmpeg catches up.
-			ready, shouldDiscontinuity := streamMgr.WaitForStreamReady(slug, 8*time.Second)
+			isPreview := req.URL.Query().Get("preview") == "1"
+			waitTimeout := 8 * time.Second
+
+			ready, shouldDiscontinuity := streamMgr.WaitForStreamReady(req.Context(), slug, waitTimeout)
 			if !ready {
+				if req.Context().Err() != nil {
+					return
+				}
+				if isPreview {
+					status, errMsg := streamMgr.GetStreamState(slug)
+					w.Header().Set("Content-Type", "application/json")
+					if status == "error" {
+						w.WriteHeader(http.StatusBadGateway)
+						if req.Method != http.MethodHead {
+							_ = json.NewEncoder(w).Encode(map[string]string{
+								"status": status,
+								"error":  errMsg,
+							})
+						}
+						return
+					}
+					w.Header().Set("Retry-After", "1")
+					w.WriteHeader(http.StatusServiceUnavailable)
+					if req.Method != http.MethodHead {
+						_ = json.NewEncoder(w).Encode(map[string]string{
+							"status":  status,
+							"message": "Stream is still starting",
+						})
+					}
+					return
+				}
+
 				// FFmpeg is still cold-starting: serve dynamic loading bumper playlist with sliding buffer
+				bumperPlaylist := streamMgr.GenerateDynamicLoadingPlaylist(slug)
+				w.Header().Set("Content-Length", fmt.Sprintf("%d", len(bumperPlaylist)))
 				w.WriteHeader(http.StatusOK)
-				w.Write([]byte(streamMgr.GenerateDynamicLoadingPlaylist(slug)))
+				if req.Method != http.MethodHead {
+					w.Write([]byte(bumperPlaylist))
+				}
 				return
 			}
 
 			// Stream is ready on disk
 			playlistPath := filepath.Join(db.GetStreamsDir(), slug, filename)
-			if shouldDiscontinuity {
+			if shouldDiscontinuity || streamMgr.GetLiveSeqOffset(slug) > 0 {
 				data, err := os.ReadFile(playlistPath)
 				if err == nil {
-					content := string(data)
-					if !strings.Contains(content, "#EXT-X-DISCONTINUITY") {
-						idx := strings.Index(content, "#EXTINF")
-						if idx != -1 {
-							content = content[:idx] + "#EXT-X-DISCONTINUITY\n" + content[idx:]
-						}
-					}
+					content := streamMgr.PrepareLivePlaylist(slug, string(data), shouldDiscontinuity)
+					w.Header().Set("Content-Length", fmt.Sprintf("%d", len(content)))
 					w.WriteHeader(http.StatusOK)
-					w.Write([]byte(content))
+					if req.Method != http.MethodHead {
+						w.Write([]byte(content))
+					}
 					return
 				}
 			}
@@ -222,9 +250,10 @@ func RegisterRoutes(
 			return
 		}
 
-		// Serve TS media segments
+		// Serve TS media segments (no-store prevents stale segment_000.ts caching after on-demand restarts)
 		segmentPath := filepath.Join(db.GetStreamsDir(), slug, filename)
 		w.Header().Set("Content-Type", "video/mp2t")
+		w.Header().Set("Cache-Control", "no-store")
 		http.ServeFile(w, req, segmentPath)
 	})
 

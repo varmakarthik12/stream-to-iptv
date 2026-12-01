@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { X, Copy, Check, Upload, Search, Film, Layers, Calendar, Image as ImageIcon, Cpu, AlertCircle } from 'lucide-react';
 import { api, Stream, Category, Logo, EPGSource, EPGChannel } from '../api';
 import { copyToClipboard } from '../utils/clipboard';
@@ -37,7 +37,7 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
   // Advanced FFmpeg
   const [bufferSize, setBufferSize] = useState(stream?.buffer_size || '1000000');
   const [fifoSize, setFifoSize] = useState(stream?.fifo_size || '');
-  const [programId, setProgramId] = useState(stream?.program_id || '1');
+  const [programId, setProgramId] = useState(stream ? (stream.program_id ?? '') : '');
   const [localAddr, setLocalAddr] = useState(stream?.local_addr || '');
   const [analyzeDuration, setAnalyzeDuration] = useState(stream?.analyze_duration || '');
   const [probeSize, setProbeSize] = useState(stream?.probe_size || '');
@@ -77,8 +77,20 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
   const [error, setError] = useState<string | null>(null);
   const [copiedUrl, setCopiedUrl] = useState(false);
 
+  const onCloseRef = useRef(onClose);
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     loadAuxData();
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        onCloseRef.current();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   const loadAuxData = async () => {
@@ -194,11 +206,45 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
     }
   };
 
+  const normalizeMediaUrlInput = (raw: string): { url: string; error?: string } => {
+    let u = raw.trim();
+    if (!u) return { url: '', error: 'Please provide channel name and media stream source URL' };
+    const lower = u.toLowerCase();
+    if (/^(udp|http|https|rtsp|rtmp|srt)(:\/\/|:)?$/.test(lower)) {
+      return { url: u, error: `Incomplete media URL "${u}": please include host and port (e.g. udp://239.239.10.4:5555)` };
+    }
+    if (lower.startsWith('udp:.//')) {
+      u = 'udp://' + u.slice('udp:.//'.length).replace(/^\/+/, '');
+    } else if (lower.startsWith('udp:') && !lower.startsWith('udp://')) {
+      u = 'udp://' + u.slice('udp:'.length).replace(/^[:/]+/, '');
+    } else if (/^\d{1,3}(\.\d{1,3}){3}:\d+([/?].*)?$/.test(u)) {
+      u = 'udp://' + u;
+    }
+
+    const schemeMatch = u.match(/^(udp|http|https|rtsp|rtmp|srt):\/\/(.*)$/i);
+    if (schemeMatch) {
+      const rest = schemeMatch[2].trim();
+      if (!rest || rest.startsWith('/') || rest.startsWith('?')) {
+        return { url: raw.trim(), error: `Incomplete media URL "${raw.trim()}": missing host` };
+      }
+    }
+    return { url: u };
+  };
+
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!name.trim() || !mediaUrl.trim()) {
       setError('Please provide channel name and media stream source URL');
       return;
+    }
+
+    const normalized = normalizeMediaUrlInput(mediaUrl);
+    if (normalized.error) {
+      setError(normalized.error);
+      return;
+    }
+    if (normalized.url !== mediaUrl) {
+      setMediaUrl(normalized.url);
     }
 
     setSaving(true);
@@ -226,7 +272,7 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
       const payload: Partial<Stream> = {
         name: name.trim(),
         slug: slug.trim(),
-        media_url: mediaUrl.trim(),
+        media_url: normalized.url,
         tvg_id: computedTvgId,
         tvg_name: computedTvgName,
         tvg_chno: tvgChno.trim(),
@@ -273,16 +319,16 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
     <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-4 bg-slate-950/80 backdrop-blur-sm animate-in fade-in overflow-y-auto">
       <div className="bg-slate-900 border border-slate-800 rounded-2xl max-w-3xl w-full my-4 sm:my-8 shadow-2xl overflow-hidden flex flex-col">
         {/* Header */}
-        <div className="flex items-center justify-between px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800 bg-slate-900/90">
-          <div className="flex items-center space-x-3">
-            <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20">
+        <div className="flex items-center justify-between gap-3 px-4 sm:px-6 py-3.5 sm:py-4 border-b border-slate-800 bg-slate-900/90 min-w-0">
+          <div className="flex items-center space-x-3 min-w-0">
+            <div className="w-8 h-8 rounded-lg bg-indigo-500/10 text-indigo-400 flex items-center justify-center border border-indigo-500/20 shrink-0">
               <Film className="w-4 h-4" />
             </div>
-            <h3 className="text-base sm:text-lg font-bold text-white">
+            <h3 className="text-base sm:text-lg font-bold text-white truncate">
               {stream ? 'Edit Stream Channel' : 'Add New Stream Channel'}
             </h3>
           </div>
-          <button onClick={onClose} className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800">
+          <button type="button" onClick={onClose} aria-label="Close modal" className="p-1.5 rounded-lg text-slate-400 hover:text-slate-200 hover:bg-slate-800 shrink-0">
             <X className="w-4 h-4" />
           </button>
         </div>
@@ -898,16 +944,16 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
             {showAdvanced && (
               <div className="mt-3 grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-950 p-4 rounded-xl border border-slate-800">
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">Program ID</label>
+                  <label className="block text-xs text-slate-400 mb-1">Program ID (Optional)</label>
                   <input
                     type="text"
                     value={programId}
                     onChange={(e) => setProgramId(e.target.value)}
-                    placeholder="1"
-                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono focus:outline-none focus:border-indigo-500"
+                    placeholder="Auto (single-program SPTS / HTTP) or e.g. 1, 101"
+                    className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    MPEG-TS program to stream (-map 0:p:&lt;id&gt;). Defaults to 1.
+                    MPEG-TS program to stream (-map 0:p:&lt;id&gt;). Leave empty for single-program SPTS/HTTP feeds (faster 2MB probe).
                   </span>
                 </div>
                 <div>
@@ -954,11 +1000,11 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
                     type="text"
                     value={analyzeDuration}
                     onChange={(e) => setAnalyzeDuration(e.target.value)}
-                    placeholder="Auto (2000000 SPTS / 5000000 MPTS)"
+                    placeholder="Auto (2000000 SPTS / 2000000→5000000 MPTS)"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Analysis time in microseconds (-analyzeduration). Defaults to 2s (5s for MPTS).
+                    Analysis time in microseconds (-analyzeduration). Defaults to 2s with automatic 5s MPTS escalation.
                   </span>
                 </div>
                 <div>
@@ -967,11 +1013,11 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
                     type="text"
                     value={probeSize}
                     onChange={(e) => setProbeSize(e.target.value)}
-                    placeholder="Auto (2000000 SPTS / 10000000 MPTS)"
+                    placeholder="Auto (2000000 SPTS / 5000000→10000000 MPTS)"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Input probe buffer in bytes (-probesize). Defaults to 2MB (10MB for MPTS).
+                    Input probe buffer in bytes (-probesize). Defaults to 2MB (5MB MPTS, auto-escalating to 10MB if needed).
                   </span>
                 </div>
                 <div className="sm:col-span-2 flex items-center space-x-6 pt-2">
