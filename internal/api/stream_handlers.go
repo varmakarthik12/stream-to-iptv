@@ -118,7 +118,7 @@ func (h *APIHandler) CreateStream(w http.ResponseWriter, r *http.Request) {
 		st.IdleTimeoutSec = 180
 	}
 	if st.BufferSize == "" {
-		st.BufferSize = "1000000"
+		st.BufferSize = "4194304"
 	}
 
 	if strings.TrimSpace(st.TVGName) == "" {

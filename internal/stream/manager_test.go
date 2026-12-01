@@ -153,24 +153,27 @@ func TestBuildFFmpegArgs_ProbingSettings(t *testing.T) {
 		t.Errorf("Expected non-UDP HTTP stream not to force -f mpegts, got: %s", sptsArgs)
 	}
 
-	// 2. MPTS stream with ProgramID -> fast Tier-1 defaults (1000000 / 3000000), explicit -f mpegts, and clean A/V map
+	// 2. MPTS stream with ProgramID -> balanced 2s/5MB defaults, explicit -f mpegts, smooth 2s HLS, and clean A/V map
 	mptsStream := &models.Stream{
 		Slug:      "mpts-stream",
 		MediaURL:  "udp://239.239.10.3:5555",
 		ProgramID: "10303",
 	}
 	mptsArgs := strings.Join(buildFFmpegArgs(mptsStream, tempDir), " ")
-	if !strings.Contains(mptsArgs, "-analyzeduration 1000000 -probesize 3000000") {
-		t.Errorf("Expected MPTS stream to default to fast Tier-1 1000000/3000000, got: %s", mptsArgs)
+	if !strings.Contains(mptsArgs, "-analyzeduration 2000000 -probesize 5000000") {
+		t.Errorf("Expected MPTS stream to default to 2000000/5000000, got: %s", mptsArgs)
 	}
 	if !strings.Contains(mptsArgs, "-f mpegts -i udp://") {
 		t.Errorf("Expected UDP stream to force -f mpegts before -i, got: %s", mptsArgs)
 	}
+	if strings.Contains(mptsArgs, "-dts_delta_threshold") || strings.Contains(mptsArgs, "-fpsprobesize") {
+		t.Errorf("Expected timestamp/FPS probing overrides removed to prevent broadcast stutter, got: %s", mptsArgs)
+	}
 	if !strings.Contains(mptsArgs, "-map 0:p:10303:v:0? -map 0:p:10303:a:0? -sn -dn -ignore_unknown") {
 		t.Errorf("Expected MPTS stream to map primary video/audio cleanly, got: %s", mptsArgs)
 	}
-	if !strings.Contains(mptsArgs, "-hls_init_time 1 -hls_time 3") {
-		t.Errorf("Expected -hls_init_time 1 -hls_time 3 for rapid cold start, got: %s", mptsArgs)
+	if !strings.Contains(mptsArgs, "-hls_time 2 -hls_list_size 12") || strings.Contains(mptsArgs, "-hls_init_time") {
+		t.Errorf("Expected uniform -hls_time 2 -hls_list_size 12 without -hls_init_time, got: %s", mptsArgs)
 	}
 	if !strings.Contains(mptsArgs, "timeout=5000000") {
 		t.Errorf("Expected UDP timeout=5000000, got: %s", mptsArgs)
@@ -288,13 +291,13 @@ func TestPrepareInputURL(t *testing.T) {
 		t.Fatalf("Expected error for incomplete media URL")
 	}
 
-	// Default FIFO size when unset should be 65536 packets (~12.3 MB, not 1000000 = 188 MB)
+	// Default FIFO and socket buffer sizes when unset: 131072 packets (~24.6 MB) and 4194304 bytes (4 MB)
 	defaultPrepared, isUDPDefault, err := prepareInputURL(&models.Stream{MediaURL: "udp://239.239.10.1:5555"})
 	if err != nil || !isUDPDefault {
 		t.Fatalf("prepareInputURL default UDP failed: err=%v isUDP=%v", err, isUDPDefault)
 	}
-	if !strings.Contains(defaultPrepared, "fifo_size=65536") {
-		t.Errorf("Expected default UDP fifo_size=65536, got %q", defaultPrepared)
+	if !strings.Contains(defaultPrepared, "fifo_size=131072") || !strings.Contains(defaultPrepared, "buffer_size=4194304") {
+		t.Errorf("Expected default UDP fifo_size=131072 and buffer_size=4194304, got %q", defaultPrepared)
 	}
 }
 

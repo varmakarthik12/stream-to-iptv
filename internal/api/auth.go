@@ -155,7 +155,7 @@ func (h *AuthHandler) importConfigJSON() int {
 			TVGId:           osItem.TVGId,
 			Mode:            "ondemand",
 			IdleTimeoutSec:  180,
-			BufferSize:      getEnvWithDefault("BUFFER_SIZE", "1000000"),
+			BufferSize:      getEnvWithDefault("BUFFER_SIZE", "4194304"),
 			FifoSize:        os.Getenv("FIFO_SIZE"),
 			UseGPU:          strings.EqualFold(os.Getenv("USE_GPU"), "true"),
 			OverrunNonfatal: strings.EqualFold(os.Getenv("OVERRUN_NONFATAL"), "true"),

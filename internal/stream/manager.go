@@ -1145,11 +1145,11 @@ func hasQueryParam(rawURL, key string) bool {
 	return false
 }
 
-// prepareInputURL normalizes the stream source URL and appends protocol-appropriate
 func isUDPURL(rawURL string) bool {
 	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "udp://")
 }
 
+// prepareInputURL normalizes the stream source URL and appends protocol-appropriate
 // FFmpeg/FFprobe input parameters (localaddr, fifo_size, buffer_size, overrun_nonfatal, timeout).
 func prepareInputURL(stream *models.Stream) (preparedURL string, isUDP bool, err error) {
 	input, err := NormalizeMediaURL(stream.MediaURL)
@@ -1159,15 +1159,17 @@ func prepareInputURL(stream *models.Stream) (preparedURL string, isUDP bool, err
 
 	var inputParams []string
 	// FFmpeg's UDP -fifo_size is measured in 188-byte TS packets (FFmpeg default: 28672 ~= 5.4 MB).
-	// Defaulting to 65536 packets (~12.3 MB) absorbs bursts without allocating 188 MB per stream.
+	// Defaulting to 131072 packets (~24.6 MB) absorbs burst jitter on high-bitrate MPTS muxes without
+	// allocating 188 MB per stream.
 	fifoSize := strings.TrimSpace(stream.FifoSize)
 	if fifoSize == "" {
-		fifoSize = "65536"
+		fifoSize = "131072"
 	}
 
+	// 4 MB kernel UDP receive buffer avoids silent packet drops on busy shared multicast muxes.
 	bufferSize := strings.TrimSpace(stream.BufferSize)
 	if bufferSize == "" {
-		bufferSize = "1000000"
+		bufferSize = "4194304"
 	}
 
 	isUDP = isUDPURL(input)
@@ -1229,7 +1231,8 @@ func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ff
 	args = append(args, "-hide_banner", "-nostats", "-loglevel", "info")
 
 	// Probing settings:
-	// Default to 2000000 / 2000000 (2s / 2MB) for SPTS and 1000000 / 3000000 (1s / 3MB) for MPTS cold-start,
+	// Default to 2000000 / 2000000 (2s / 2MB) for SPTS and 2000000 / 5000000 (2s / 5MB) for MPTS cold-start,
+	// so large 25+ PID multicast muxes gather full SPS/PPS & FPS before muxing begins,
 	// escalating automatically to 5000000 / 10000000 if codec parameters are incomplete.
 	// Explicit stream settings (AnalyzeDuration / ProbeSize) or run options override defaults.
 	programID := strings.TrimSpace(stream.ProgramID)
@@ -1238,8 +1241,8 @@ func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ff
 	analyzeDuration := "2000000"
 	probeSize := "2000000"
 	if hasProgramID {
-		analyzeDuration = "1000000"
-		probeSize = "3000000"
+		analyzeDuration = "2000000"
+		probeSize = "5000000"
 	}
 	if opts.AnalyzeDuration != "" {
 		analyzeDuration = opts.AnalyzeDuration
@@ -1254,11 +1257,11 @@ func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ff
 		probeSize = customProbe
 	}
 
+	// Keep FFmpeg's default FPS probing and default 10s dts_delta_threshold so broadcast B-frames
+	// and MPEG-TS PCR/PTS wraps recover cleanly instead of causing multi-hundred-second HLS gaps.
 	args = append(args,
 		"-analyzeduration", analyzeDuration,
 		"-probesize", probeSize,
-		"-fpsprobesize", "0",
-		"-dts_delta_threshold", "100000",
 	)
 
 	if stream.UseGPU {
@@ -1302,10 +1305,10 @@ func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ff
 	// preventing decode errors (e.g. non-existing PPS 0, MEDIA_ERR_DECODE) on Apple AVPlayer and mobile decoders.
 	args = append(args, "-c", "copy", "-bsf:v", "dump_extra", "-fflags", "+genpts+discardcorrupt")
 
-	// Fast 1-second initial HLS segment for rapid cold-start, transitioning to 3-second segments thereafter.
+	// Uniform 2-second HLS segments keep cold-start fast (~2s) without the 1s->3s buffer starvation cliff.
 	// temp_file: FFmpeg writes to a temp file then atomically renames to the final .m3u8,
 	// preventing IsStreamReady from reading a partially-written playlist.
-	args = append(args, "-hls_init_time", "1", "-hls_time", "3", "-hls_list_size", "10", "-hls_flags", "delete_segments+temp_file")
+	args = append(args, "-hls_time", "2", "-hls_list_size", "12", "-hls_flags", "delete_segments+temp_file")
 
 	segmentPattern := filepath.Join(streamDir, "segment_%03d.ts")
 	playlistPath := filepath.Join(streamDir, stream.Slug+".m3u8")

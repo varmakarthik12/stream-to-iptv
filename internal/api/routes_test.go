@@ -322,5 +322,8 @@ func TestCreateStream_URLValidation(t *testing.T) {
 	if created.MediaURL != "udp://239.1.2.3:5000" {
 		t.Errorf("Expected normalized media_url udp://239.1.2.3:5000, got %q", created.MediaURL)
 	}
+	if created.BufferSize != "4194304" {
+		t.Errorf("Expected default buffer_size 4194304, got %q", created.BufferSize)
+	}
 }
 

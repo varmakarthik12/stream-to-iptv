@@ -293,6 +293,7 @@ export const StreamPlayerModal: React.FC<StreamPlayerModalProps> = ({
       liveMaxLatencyDurationCount: 10,
       liveDurationInfinity: true,
       highBufferWatchdogPeriod: 2,
+      maxBufferHole: 0.5,
       nudgeMaxRetry: 10,
       nudgeOffset: 0.2,
       manifestLoadingTimeOut: 15000,
