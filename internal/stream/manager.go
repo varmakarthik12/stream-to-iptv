@@ -885,6 +885,11 @@ func (m *Manager) runFFmpegLoop(ctx context.Context, stream *models.Stream, stat
 				case <-time.After(5 * time.Second):
 				}
 			}
+			// Reset transient fallback state between always_on reconnect cycles so temporary glitches
+			// don't lock the stream into extended probe or video-only fallback permanently.
+			probeEscalated = false
+			audioFallbackApplied = false
+			opts = ffmpegRunOptions{}
 			continue
 		}
 
@@ -969,7 +974,11 @@ func (m *Manager) probeWorkingAudioIndex(ctx context.Context, stream *models.Str
 	defer cancel()
 
 	ffprobeBin := m.ResolveFFprobeBinary()
-	args := []string{"-v", "quiet", "-analyzeduration", "5000000", "-probesize", "10000000", "-print_format", "json", "-show_programs", "-show_streams", preparedURL}
+	args := []string{"-v", "quiet", "-analyzeduration", "5000000", "-probesize", "10000000", "-print_format", "json", "-show_programs", "-show_streams"}
+	if isUDPURL(preparedURL) {
+		args = append(args, "-f", "mpegts")
+	}
+	args = append(args, preparedURL)
 	cmd := exec.CommandContext(probeCtx, ffprobeBin, args...)
 	out, err := cmd.Output()
 	if err != nil || len(out) == 0 {
@@ -1137,6 +1146,10 @@ func hasQueryParam(rawURL, key string) bool {
 }
 
 // prepareInputURL normalizes the stream source URL and appends protocol-appropriate
+func isUDPURL(rawURL string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(rawURL)), "udp://")
+}
+
 // FFmpeg/FFprobe input parameters (localaddr, fifo_size, buffer_size, overrun_nonfatal, timeout).
 func prepareInputURL(stream *models.Stream) (preparedURL string, isUDP bool, err error) {
 	input, err := NormalizeMediaURL(stream.MediaURL)
@@ -1145,17 +1158,19 @@ func prepareInputURL(stream *models.Stream) (preparedURL string, isUDP bool, err
 	}
 
 	var inputParams []string
-	fifoSize := "1000000"
-	if stream.FifoSize != "" {
-		fifoSize = stream.FifoSize
+	// FFmpeg's UDP -fifo_size is measured in 188-byte TS packets (FFmpeg default: 28672 ~= 5.4 MB).
+	// Defaulting to 65536 packets (~12.3 MB) absorbs bursts without allocating 188 MB per stream.
+	fifoSize := strings.TrimSpace(stream.FifoSize)
+	if fifoSize == "" {
+		fifoSize = "65536"
 	}
 
-	bufferSize := "1000000"
-	if stream.BufferSize != "" {
-		bufferSize = stream.BufferSize
+	bufferSize := strings.TrimSpace(stream.BufferSize)
+	if bufferSize == "" {
+		bufferSize = "1000000"
 	}
 
-	isUDP = strings.HasPrefix(strings.ToLower(input), "udp://")
+	isUDP = isUDPURL(input)
 
 	if isUDP {
 		localAddr := strings.TrimSpace(stream.LocalAddr)
@@ -1178,8 +1193,8 @@ func prepareInputURL(stream *models.Stream) (preparedURL string, isUDP bool, err
 			inputParams = append(inputParams, "timeout=5000000")
 		}
 	} else {
-		if stream.FifoSize != "" && !hasQueryParam(input, "fifo_size") {
-			inputParams = append(inputParams, fmt.Sprintf("fifo_size=%s", stream.FifoSize))
+		if fifoSize := strings.TrimSpace(stream.FifoSize); fifoSize != "" && !hasQueryParam(input, "fifo_size") {
+			inputParams = append(inputParams, fmt.Sprintf("fifo_size=%s", fifoSize))
 		}
 		if stream.OverrunNonfatal && !hasQueryParam(input, "overrun_nonfatal") {
 			inputParams = append(inputParams, "overrun_nonfatal=1")
@@ -1204,23 +1219,27 @@ func buildFFmpegArgs(stream *models.Stream, streamDir string) []string {
 func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ffmpegRunOptions) []string {
 	var args []string
 
-	input, _, err := prepareInputURL(stream)
+	input, isUDP, err := prepareInputURL(stream)
 	if err != nil {
 		input = stream.MediaURL
+		isUDP = isUDPURL(input)
 	}
 
 	// Global / input options: info level captures mapped stream codecs without progress spam
 	args = append(args, "-hide_banner", "-nostats", "-loglevel", "info")
 
 	// Probing settings:
-	// Default to 2000000 (2s / 2MB) for SPTS and 2000000 / 5000000 (2s / 5MB) for MPTS cold-start,
+	// Default to 2000000 / 2000000 (2s / 2MB) for SPTS and 1000000 / 3000000 (1s / 3MB) for MPTS cold-start,
 	// escalating automatically to 5000000 / 10000000 if codec parameters are incomplete.
 	// Explicit stream settings (AnalyzeDuration / ProbeSize) or run options override defaults.
+	programID := strings.TrimSpace(stream.ProgramID)
+	hasProgramID := programID != "" && programID != "0"
+
 	analyzeDuration := "2000000"
 	probeSize := "2000000"
-	if stream.ProgramID != "" && stream.ProgramID != "0" {
-		analyzeDuration = "2000000"
-		probeSize = "5000000"
+	if hasProgramID {
+		analyzeDuration = "1000000"
+		probeSize = "3000000"
 	}
 	if opts.AnalyzeDuration != "" {
 		analyzeDuration = opts.AnalyzeDuration
@@ -1246,19 +1265,24 @@ func buildFFmpegArgsWithOptions(stream *models.Stream, streamDir string, opts ff
 		args = append(args, "-hwaccel", "cuda")
 	}
 
+	// Skip FFmpeg's 1 MB format-guessing pass on raw UDP feeds (always MPEG-TS)
+	if isUDP {
+		args = append(args, "-f", "mpegts")
+	}
+
 	// Input URL
 	args = append(args, "-i", input)
 
 	// Stream mapping: select primary video + audio and strip data/subtitle/broken extra PIDs
-	if stream.ProgramID != "" && stream.ProgramID != "0" {
-		args = append(args, "-map", fmt.Sprintf("0:p:%s:v:0?", stream.ProgramID))
+	if hasProgramID {
+		args = append(args, "-map", fmt.Sprintf("0:p:%s:v:0?", programID))
 		switch opts.AudioMode {
 		case "none":
 			args = append(args, "-an")
 		case "index":
-			args = append(args, "-map", fmt.Sprintf("0:p:%s:a:%d?", stream.ProgramID, opts.AudioStreamIdx))
+			args = append(args, "-map", fmt.Sprintf("0:p:%s:a:%d?", programID, opts.AudioStreamIdx))
 		default:
-			args = append(args, "-map", fmt.Sprintf("0:p:%s:a:0?", stream.ProgramID))
+			args = append(args, "-map", fmt.Sprintf("0:p:%s:a:0?", programID))
 		}
 	} else {
 		args = append(args, "-map", "0:v:0?")
@@ -1598,7 +1622,7 @@ func (m *Manager) WaitForStreamReady(ctx context.Context, slug string, timeout t
 		return false, false
 	}
 
-	ticker := time.NewTicker(100 * time.Millisecond)
+	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	timer := time.NewTimer(timeout)
 	defer timer.Stop()

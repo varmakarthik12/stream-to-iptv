@@ -953,7 +953,7 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    MPEG-TS program to stream (-map 0:p:&lt;id&gt;). Leave empty for single-program SPTS/HTTP feeds (faster 2MB probe).
+                    MPEG-TS program to stream (-map 0:p:&lt;id&gt;). Leave empty for single-program SPTS/HTTP feeds; MPTS uses fast 1s / 3MB probing.
                   </span>
                 </div>
                 <div>
@@ -982,16 +982,16 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
                   </span>
                 </div>
                 <div>
-                  <label className="block text-xs text-slate-400 mb-1">FIFO Size</label>
+                  <label className="block text-xs text-slate-400 mb-1">FIFO Size (packets)</label>
                   <input
                     type="text"
                     value={fifoSize}
                     onChange={(e) => setFifoSize(e.target.value)}
-                    placeholder="1000000"
+                    placeholder="65536"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Ring buffer size for UDP streams. Defaults to 1000000.
+                    UDP ring buffer in 188-byte TS packets. Defaults to 65536 (~12.3 MB).
                   </span>
                 </div>
                 <div>
@@ -1000,11 +1000,11 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
                     type="text"
                     value={analyzeDuration}
                     onChange={(e) => setAnalyzeDuration(e.target.value)}
-                    placeholder="Auto (2000000 SPTS / 2000000→5000000 MPTS)"
+                    placeholder="Auto (2000000 SPTS / 1000000→5000000 MPTS)"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Analysis time in microseconds (-analyzeduration). Defaults to 2s with automatic 5s MPTS escalation.
+                    Analysis time in microseconds (-analyzeduration). Defaults to 1s MPTS / 2s SPTS with automatic 5s fallback.
                   </span>
                 </div>
                 <div>
@@ -1013,11 +1013,11 @@ export const StreamEditorModal: React.FC<StreamEditorModalProps> = ({ stream, on
                     type="text"
                     value={probeSize}
                     onChange={(e) => setProbeSize(e.target.value)}
-                    placeholder="Auto (2000000 SPTS / 5000000→10000000 MPTS)"
+                    placeholder="Auto (2000000 SPTS / 3000000→10000000 MPTS)"
                     className="w-full bg-slate-900 border border-slate-800 rounded-lg px-3 py-1.5 text-xs text-slate-200 font-mono placeholder-slate-600 focus:outline-none focus:border-indigo-500"
                   />
                   <span className="text-[10px] text-slate-500 mt-1 block">
-                    Input probe buffer in bytes (-probesize). Defaults to 2MB (5MB MPTS, auto-escalating to 10MB if needed).
+                    Input probe buffer in bytes (-probesize). Defaults to 3MB MPTS / 2MB SPTS, auto-escalating to 10MB if needed.
                   </span>
                 </div>
                 <div className="sm:col-span-2 flex items-center space-x-6 pt-2">

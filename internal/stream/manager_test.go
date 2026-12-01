@@ -140,7 +140,7 @@ func TestBuildFFmpegArgs_LocalAddrAndProgramID(t *testing.T) {
 func TestBuildFFmpegArgs_ProbingSettings(t *testing.T) {
 	tempDir := t.TempDir()
 
-	// 1. Standard SPTS stream without ProgramID -> fast defaults (2000000 / 2000000)
+	// 1. Standard SPTS stream without ProgramID -> fast defaults (2000000 / 2000000), auto format on HTTP
 	sptsStream := &models.Stream{
 		Slug:     "spts-stream",
 		MediaURL: "http://example.com/live.m3u8",
@@ -149,16 +149,22 @@ func TestBuildFFmpegArgs_ProbingSettings(t *testing.T) {
 	if !strings.Contains(sptsArgs, "-analyzeduration 2000000 -probesize 2000000") {
 		t.Errorf("Expected SPTS stream to default to 2000000/2000000, got: %s", sptsArgs)
 	}
+	if strings.Contains(sptsArgs, "-f mpegts") {
+		t.Errorf("Expected non-UDP HTTP stream not to force -f mpegts, got: %s", sptsArgs)
+	}
 
-	// 2. MPTS stream with ProgramID -> fast Tier-1 defaults (2000000 / 5000000) and clean A/V map
+	// 2. MPTS stream with ProgramID -> fast Tier-1 defaults (1000000 / 3000000), explicit -f mpegts, and clean A/V map
 	mptsStream := &models.Stream{
 		Slug:      "mpts-stream",
 		MediaURL:  "udp://239.239.10.3:5555",
 		ProgramID: "10303",
 	}
 	mptsArgs := strings.Join(buildFFmpegArgs(mptsStream, tempDir), " ")
-	if !strings.Contains(mptsArgs, "-analyzeduration 2000000 -probesize 5000000") {
-		t.Errorf("Expected MPTS stream to default to fast Tier-1 2000000/5000000, got: %s", mptsArgs)
+	if !strings.Contains(mptsArgs, "-analyzeduration 1000000 -probesize 3000000") {
+		t.Errorf("Expected MPTS stream to default to fast Tier-1 1000000/3000000, got: %s", mptsArgs)
+	}
+	if !strings.Contains(mptsArgs, "-f mpegts -i udp://") {
+		t.Errorf("Expected UDP stream to force -f mpegts before -i, got: %s", mptsArgs)
 	}
 	if !strings.Contains(mptsArgs, "-map 0:p:10303:v:0? -map 0:p:10303:a:0? -sn -dn -ignore_unknown") {
 		t.Errorf("Expected MPTS stream to map primary video/audio cleanly, got: %s", mptsArgs)
@@ -195,6 +201,34 @@ func TestBuildFFmpegArgs_ProbingSettings(t *testing.T) {
 	customArgs := strings.Join(buildFFmpegArgs(customStream, tempDir), " ")
 	if !strings.Contains(customArgs, "-analyzeduration 8000000 -probesize 16000000") {
 		t.Errorf("Expected custom overrides to take precedence, got: %s", customArgs)
+	}
+
+	// 4. ProgramID "0" and non-UDP RTP feeds must use SPTS defaults without forcing -f mpegts
+	rtpZeroStream := &models.Stream{
+		Slug:      "rtp-zero-stream",
+		MediaURL:  "rtp://239.239.10.3:5555",
+		ProgramID: "0",
+	}
+	rtpZeroArgs := strings.Join(buildFFmpegArgs(rtpZeroStream, tempDir), " ")
+	if !strings.Contains(rtpZeroArgs, "-analyzeduration 2000000 -probesize 2000000") {
+		t.Errorf("Expected ProgramID '0' RTP stream to use SPTS defaults 2000000/2000000, got: %s", rtpZeroArgs)
+	}
+	if !strings.Contains(rtpZeroArgs, "-map 0:v:0?") || strings.Contains(rtpZeroArgs, "-map 0:p:0") {
+		t.Errorf("Expected ProgramID '0' to map SPTS rather than -map 0:p:0, got: %s", rtpZeroArgs)
+	}
+	if strings.Contains(rtpZeroArgs, "-f mpegts") {
+		t.Errorf("Expected rtp:// stream not to force -f mpegts, got: %s", rtpZeroArgs)
+	}
+
+	// 5. Whitespace around ProgramID is trimmed cleanly
+	paddedProgStream := &models.Stream{
+		Slug:      "padded-prog",
+		MediaURL:  "udp://239.239.10.3:5555",
+		ProgramID: " 102 ",
+	}
+	paddedArgs := strings.Join(buildFFmpegArgs(paddedProgStream, tempDir), " ")
+	if !strings.Contains(paddedArgs, "-map 0:p:102:v:0?") {
+		t.Errorf("Expected trimmed ProgramID -map 0:p:102:v:0?, got: %s", paddedArgs)
 	}
 }
 
@@ -252,6 +286,15 @@ func TestPrepareInputURL(t *testing.T) {
 
 	if _, _, err := prepareInputURL(&models.Stream{MediaURL: "udp://"}); err == nil {
 		t.Fatalf("Expected error for incomplete media URL")
+	}
+
+	// Default FIFO size when unset should be 65536 packets (~12.3 MB, not 1000000 = 188 MB)
+	defaultPrepared, isUDPDefault, err := prepareInputURL(&models.Stream{MediaURL: "udp://239.239.10.1:5555"})
+	if err != nil || !isUDPDefault {
+		t.Fatalf("prepareInputURL default UDP failed: err=%v isUDP=%v", err, isUDPDefault)
+	}
+	if !strings.Contains(defaultPrepared, "fifo_size=65536") {
+		t.Errorf("Expected default UDP fifo_size=65536, got %q", defaultPrepared)
 	}
 }
 
@@ -388,6 +431,19 @@ func TestOnDemandStream_IdleAndAutoRecover(t *testing.T) {
 	}
 }
 
+func waitForCodecInfo(t *testing.T, mgr *Manager, slug string) StreamRuntimeInfo {
+	t.Helper()
+	deadline := time.Now().Add(1500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		info := mgr.GetStreamRuntimeInfo(slug)
+		if info.VideoCodec != "" && info.AudioCodec != "" && info.Resolution != "" {
+			return info
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return mgr.GetStreamRuntimeInfo(slug)
+}
+
 func TestFFmpegRealPipeline_CodecDetectionAndFastStartup(t *testing.T) {
 	ffmpegBin := ResolveSystemFFmpeg()
 	if _, err := exec.LookPath(ffmpegBin); err != nil && !fileExistsAndExec(ffmpegBin) {
@@ -441,9 +497,8 @@ func TestFFmpegRealPipeline_CodecDetectionAndFastStartup(t *testing.T) {
 	}
 	t.Logf("Synthetic stream became ready in %v", elapsed)
 
-	// Allow Output #0 info lines to flush into state
-	time.Sleep(150 * time.Millisecond)
-	info := mgr.GetStreamRuntimeInfo(st.Slug)
+	// Poll briefly for Output #0 info lines to flush into state
+	info := waitForCodecInfo(t, mgr, st.Slug)
 	if info.VideoCodec != "h264" {
 		t.Errorf("Expected detected video codec 'h264', got %q", info.VideoCodec)
 	}
@@ -452,6 +507,74 @@ func TestFFmpegRealPipeline_CodecDetectionAndFastStartup(t *testing.T) {
 	}
 	if info.Resolution != "640x360" {
 		t.Errorf("Expected detected resolution '640x360', got %q", info.Resolution)
+	}
+
+	mgr.StopStream(st.Slug)
+}
+
+func TestFFmpegRealPipeline_MPTSProgramIDFastStartup(t *testing.T) {
+	ffmpegBin := ResolveSystemFFmpeg()
+	if _, err := exec.LookPath(ffmpegBin); err != nil && !fileExistsAndExec(ffmpegBin) {
+		t.Skip("ffmpeg not installed in test environment")
+	}
+
+	tempDir := t.TempDir()
+	database, err := db.InitDB(tempDir)
+	if err != nil {
+		t.Fatalf("Failed to init DB: %v", err)
+	}
+	defer database.Close()
+
+	// Create a synthetic 2-program MPTS TS fixture (programs 101 and 102)
+	inputMPTS := filepath.Join(tempDir, "sample_mpts.ts")
+	genCmd := exec.Command(ffmpegBin,
+		"-y", "-f", "lavfi", "-i", "testsrc=size=640x360:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+		"-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25",
+		"-f", "lavfi", "-i", "sine=frequency=880:sample_rate=48000",
+		"-t", "4",
+		"-map", "0:v", "-map", "1:a", "-map", "2:v", "-map", "3:a",
+		"-c:v", "libx264", "-g", "25", "-c:a", "aac",
+		"-program", "program_num=101:st=0:st=1",
+		"-program", "program_num=102:st=2:st=3",
+		"-f", "mpegts", inputMPTS,
+	)
+	if out, err := genCmd.CombinedOutput(); err != nil {
+		t.Skipf("ffmpeg lacks libx264/aac/lavfi support for synthetic MPTS test: %v (%s)", err, string(out))
+	}
+
+	repo := repository.NewRepository(database)
+	mgr := NewManager(repo)
+	defer mgr.StopAll()
+
+	st := &models.Stream{
+		Name:      "Synthetic MPTS Test",
+		Slug:      "synthetic-mpts-test",
+		MediaURL:  inputMPTS,
+		ProgramID: "102",
+		Mode:      "ondemand",
+		Enabled:   true,
+	}
+	if _, err := repo.CreateStream(st); err != nil {
+		t.Fatalf("CreateStream failed: %v", err)
+	}
+
+	start := time.Now()
+	if err := mgr.StartStream(st); err != nil {
+		t.Fatalf("StartStream failed: %v", err)
+	}
+
+	ready, _ := mgr.WaitForStreamReady(context.Background(), st.Slug, 6*time.Second)
+	elapsed := time.Since(start)
+	if !ready {
+		logs := mgr.GetStreamLogs(st.Slug)
+		t.Fatalf("Expected synthetic MPTS program 102 stream to become ready within 6s; logs=%+v", logs)
+	}
+	t.Logf("Synthetic MPTS program 102 became ready in %v", elapsed)
+
+	info := waitForCodecInfo(t, mgr, st.Slug)
+	if info.VideoCodec != "h264" || info.AudioCodec != "aac" || info.Resolution != "640x360" {
+		t.Errorf("Expected detected h264/aac/640x360 for MPTS p:102, got %+v", info)
 	}
 
 	mgr.StopStream(st.Slug)
